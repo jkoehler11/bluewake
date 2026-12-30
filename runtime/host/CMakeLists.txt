@@ -44,6 +44,7 @@ add_executable(bluewake_host
     src/audio_watch.c
     src/fast_load.c
     src/fps_watch.c
+    src/perf_monitor.c
     src/dpad_menus.c
     src/jump_button.c
     src/climb.c
@@ -51,6 +52,8 @@ add_executable(bluewake_host
     src/desktop_menu.cpp
     src/desktop_settings.cpp
     src/texture_pack_menu.cpp
+    src/dolphin_save_menu.cpp
+    ../../apple/ios/src/dolphin_save_import.c
     src/wwhd/formats.cpp
     src/wwhd/addrlib.cpp
     src/wwhd/hd.cpp
@@ -63,6 +66,9 @@ add_executable(bluewake_host
     src/wwhd/disc_image.cpp
     src/wwhd/wiiu_disc.cpp
     src/sprint.c
+    src/turbo.c
+    src/letterbox.c
+    src/opening.c
     src/quick_doors.c
     src/haptics.c
     src/draw_tags.c
@@ -171,6 +177,32 @@ add_executable(bluewake_fps_watch_test ../../tests/fps_watch_test.c src/fps_watc
 target_link_libraries(bluewake_fps_watch_test PRIVATE gxruntime)
 target_include_directories(bluewake_fps_watch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME bluewake_fps_watch_test COMMAND bluewake_fps_watch_test)
+
+add_executable(bluewake_perf_monitor_test ../../tests/perf_monitor_test.c src/perf_monitor.c)
+target_include_directories(bluewake_perf_monitor_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+add_test(NAME bluewake_perf_monitor_test COMMAND bluewake_perf_monitor_test)
+set_tests_properties(bluewake_perf_monitor_test PROPERTIES TIMEOUT 30)
+
+add_executable(bluewake_perf_monitor_platform_test ../../tests/perf_monitor_platform_test.cpp src/perf_monitor.c)
+target_compile_features(bluewake_perf_monitor_platform_test PRIVATE cxx_std_20)
+target_include_directories(bluewake_perf_monitor_platform_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_options(bluewake_perf_monitor_platform_test PRIVATE -Wall -Wextra -Werror)
+if(NOT WIN32)
+    target_link_libraries(bluewake_perf_monitor_platform_test PRIVATE ${CMAKE_DL_LIBS})
+endif()
+add_test(NAME bluewake_perf_monitor_platform_test COMMAND bluewake_perf_monitor_platform_test)
+set_tests_properties(bluewake_perf_monitor_platform_test PROPERTIES TIMEOUT 30)
+
+# The panel's hand-written Vulkan structures against the real header, where the build
+# has one (the renderer's pinned headers do): a moved field would otherwise show as a
+# garbled card name rather than a build error.
+add_executable(bluewake_perf_monitor_vk_layout_test ../../tests/perf_monitor_vk_layout_test.c)
+target_include_directories(bluewake_perf_monitor_vk_layout_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+if(EXISTS ${GXRUNTIME_DIR}/Externals/Vulkan-Headers/include/vulkan/vulkan.h)
+    target_include_directories(bluewake_perf_monitor_vk_layout_test
+        PRIVATE ${GXRUNTIME_DIR}/Externals/Vulkan-Headers/include)
+endif()
+add_test(NAME bluewake_perf_monitor_vk_layout_test COMMAND bluewake_perf_monitor_vk_layout_test)
 
 add_executable(bluewake_bmg_patch_test ../../tests/bmg_patch_test.c)
 target_include_directories(bluewake_bmg_patch_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -503,6 +535,16 @@ target_include_directories(bluewake_card_runtime_test PRIVATE
 )
 add_test(NAME bluewake_card_runtime_test COMMAND bluewake_card_runtime_test)
 
+add_executable(bluewake_card_state_loaded_test ../../tests/card_state_loaded_test.c)
+target_link_libraries(bluewake_card_state_loaded_test PRIVATE gxruntime)
+target_include_directories(bluewake_card_state_loaded_test PRIVATE
+    ${GXRUNTIME_DIR}/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
+)
+foreach(_case marker saved kept)
+    add_test(NAME bluewake_card_state_loaded_${_case}_test COMMAND bluewake_card_state_loaded_test ${_case})
+endforeach()
+
 add_executable(bluewake_edge_intercepts_test
     ../../tests/edge_intercepts_test.c
     src/edge_intercepts.c
@@ -613,6 +655,8 @@ target_include_directories(bluewake_gxcore_dstalpha_pixels_test PRIVATE
     ${GXRUNTIME_DIR}/graphics/aurora/lib)
 target_link_libraries(bluewake_gxcore_dstalpha_pixels_test PRIVATE
     GXRuntime::aurora GXRuntime::gxcore)
+
+include("${BLUEWAKE_REPO_ROOT}/cmake/picto_peek_test.cmake")
 
 # Manual GPU oracle: proves GXSetZCompLoc writes depth before a failing alpha
 # test, so a same-depth draw using a strict comparison remains occluded.
@@ -836,6 +880,17 @@ add_test(NAME bluewake_settings_table_test COMMAND bluewake_settings_table_test)
 add_executable(bluewake_settings_file_test ../../tests/settings_file_test.cpp)
 target_compile_features(bluewake_settings_file_test PRIVATE cxx_std_20)
 add_test(NAME bluewake_settings_file_test COMMAND bluewake_settings_file_test)
+
+add_executable(bluewake_texture_pack_status_test ../../tests/texture_pack_status_test.cpp)
+target_compile_features(bluewake_texture_pack_status_test PRIVATE cxx_std_20)
+add_test(NAME bluewake_texture_pack_status_test COMMAND bluewake_texture_pack_status_test)
+
+add_executable(bluewake_input_remap_test ../../tests/input_remap_test.cpp)
+target_compile_features(bluewake_input_remap_test PRIVATE cxx_std_20)
+target_include_directories(bluewake_input_remap_test PRIVATE ${GXRUNTIME_DIR}/graphics/aurora/include)
+target_link_libraries(bluewake_input_remap_test PRIVATE ${AURORA_SDL3_TARGET})
+add_test(NAME bluewake_input_remap_test COMMAND bluewake_input_remap_test)
+set_tests_properties(bluewake_input_remap_test PROPERTIES TIMEOUT 15)
 if(UNIX)
     add_executable(bluewake_process_close_test ../../tests/process_close_test.c)
     target_include_directories(bluewake_process_close_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
@@ -887,6 +942,7 @@ set_tests_properties(bluewake_render_worker_identity_test PROPERTIES TIMEOUT 30)
 
 include("${BLUEWAKE_REPO_ROOT}/cmake/fifo_trace_worker_test.cmake")
 include("${BLUEWAKE_REPO_ROOT}/cmake/mouse_motion_test.cmake")
+include("${BLUEWAKE_REPO_ROOT}/cmake/early_events_peek_test.cmake")
 
 add_executable(bluewake_renderer_shared_flags_test ../../tests/renderer_shared_flags_test.cpp)
 target_compile_definitions(bluewake_renderer_shared_flags_test PRIVATE GXRUNTIME_HAS_AURORA_RECOMP=1)

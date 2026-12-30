@@ -46,8 +46,15 @@ PROFILE_HOST_PGO=scripts/builder/profiles/bluewake/host.profdata
 # The scene's brightness from the game, where there is depth and not the sea (Wind Waker HD's sunlight for the hour; the sea found by a mask from its textures): patches/recompcore/0192 (pdale-boop).
 # The guest-alias range query and its registry generation (RecompCore #45), and the guest alias lookup in constant time, the last hit first and then a page index (RecompCore #48): patches/recompcore/0193-0196 (irregularthanis).
 # 0.10.0 pins the bluewake-next commit that merges #45, #48 and 0186-0192.
+# Smooth Motion's attribution diagnostics and Efficient soft effects (RecompCore #49), on bluewake-next after 0.10.0: pin #49's head, fetched from upstream, until it merges.
+# SDL3's UIKit scene geometry (one app instance, external displays left to the system, orientation from the app's scene) in the vendored Aurora's SDL patch chain (RecompCore #60): patches/recompcore/0206; pin #60's head until it merges.
+# The game's depth copy read as GX_TF_Z16 (target 0xB), and steps for its depth of field and where it starts (RecompCore #61): patches/recompcore/0207-0208; #61's head, merged into bluewake-next for 0.12.0.
 RECOMPCORE_URL=https://github.com/chrissotraidis/RecompCore.git
-RECOMPCORE_SHA=78c266d20059560fa5efe68be16062c36623af6a
+# 0.13.0's batch (RecompCore #66, merged into bluewake-next as 7d3c18b1): #65, #62, #63, #58, #59, #51, #64 and #54 merged in that order, and a fix for #65 with #51: patches/recompcore/0209-0218; the pin is #66's head.
+# 0.13.0's second batch (RecompCore #70, on bluewake-next after #66): the fast Light distance blur (#67), the faster effects mask (#68) and edge smoothing (#69), all opt-in (irregularthanis): patches/recompcore/0219-0221; the pin is #70's head.
+# The held presents dropped before ImGui and RmlUi shut down, so a present the render worker still holds at quit cannot draw them (#656, RecompCore #73, on bluewake-next after #70): patches/recompcore/0222; the pin is #73's head, merged into bluewake-next as 382e42e0.
+# RecompCore #39 (merged into bluewake-next): wait for alpha-only pipelines used for Picto Box gameplay readback (patches/recompcore/0223).
+RECOMPCORE_SHA=fe742392ce6d8766f573454ba489fe3a33c1e2a5
 DOLRECOMP_SHA=b8b534591cba8ca7cd43943a655ee6e2591cf5de
 DAWN_URL=https://github.com/encounter/dawn/releases/download/v20260618.032059/dawn-ios-arm64.tar.gz
 DAWN_SHA256=ada0bafc173152d80eba7c3b2f9609a71185d5809cbd5dd3251b91a0803a7ae2
@@ -214,6 +221,7 @@ profile_mods() {
 profile_train() {
     local args=(--disc "$iso" --out "$out" --jobs "$jobs" --module-optimizations "$module_optimizations")
     [ -z "$training_save" ] || args+=(--save "$training_save")
+    [ "${direct_gate:-0}" -eq 0 ] || args+=(--direct-gate)
     # Lean memory makes the instrumented module too large to link at -O0.
     case " ${lean_arg:-} " in *" --lean-memory "*) args+=(--instrumented-opt-level 1) ;; esac
     run local-training python3 "$root/scripts/builder/train_local_pgo.py" "${args[@]}"

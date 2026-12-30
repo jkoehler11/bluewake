@@ -14,14 +14,36 @@ if(NOT UNIX OR APPLE OR WIN32)
 endif()
 
 get_filename_component(BLUEWAKE_REPO_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
+
+# The setup window shows the release number, as the Windows build shows it under
+# BlueWake.exe's properties. Both read version.json, so neither can fall behind.
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${BLUEWAKE_REPO_ROOT}/version.json)
+file(READ ${BLUEWAKE_REPO_ROOT}/version.json BLUEWAKE_VERSION_JSON)
+string(JSON BLUEWAKE_VERSION GET "${BLUEWAKE_VERSION_JSON}" version)
+if(NOT BLUEWAKE_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
+    message(FATAL_ERROR "version.json: expected a version like 0.9.0, got '${BLUEWAKE_VERSION}'")
+endif()
+configure_file(src/bluewake_version.h.in ${CMAKE_CURRENT_BINARY_DIR}/generated/bluewake_version.h @ONLY)
 set(BLUEWAKE_RECOMPCORE ${BLUEWAKE_REPO_ROOT}/ref/recompcore CACHE PATH "The RecompCore checkout to build with")
 set(GXRUNTIME_DIR ${BLUEWAKE_RECOMPCORE}/GXRuntime)
 set(BLUEWAKE_HOST_SRC ${BLUEWAKE_REPO_ROOT}/runtime/host/src)
 
 option(BLUEWAKE_LINUX_DEVELOPER_TRACING "Compile BLUEWAKE_TRACE_* probes into the host" OFF)
+option(BLUEWAKE_LINUX_EXTRACTOR_ONLY "Build only the disc extractor, without the desktop renderer" OFF)
 option(BLUEWAKE_LINUX_REGRESSION_TESTS "Build source-only Linux host regressions" OFF)
 
 add_compile_options("-ffile-prefix-map=${BLUEWAKE_REPO_ROOT}/=")
+
+# Tools the builder runs on the player's disc.
+add_executable(bluewake_disc_extract
+    ${BLUEWAKE_REPO_ROOT}/scripts/ios/disc_extract.c
+    ${BLUEWAKE_REPO_ROOT}/apple/ios/src/disc_import.c)
+target_include_directories(bluewake_disc_extract PRIVATE ${BLUEWAKE_REPO_ROOT}/apple/ios/src)
+
+# Module preparation needs the same extractor, without configuring Dawn or SDL.
+if(BLUEWAKE_LINUX_EXTRACTOR_ONLY)
+    return()
+endif()
 
 add_subdirectory(${GXRUNTIME_DIR} gxruntime_build EXCLUDE_FROM_ALL)
 
@@ -52,17 +74,23 @@ set(BLUEWAKE_HOST_SOURCES
     ${BLUEWAKE_HOST_SRC}/climb.c
     ${BLUEWAKE_HOST_SRC}/save_state.c
     ${BLUEWAKE_HOST_SRC}/sprint.c
+    ${BLUEWAKE_HOST_SRC}/turbo.c
+    ${BLUEWAKE_HOST_SRC}/letterbox.c
+    ${BLUEWAKE_HOST_SRC}/opening.c
     ${BLUEWAKE_HOST_SRC}/quick_doors.c
     ${BLUEWAKE_HOST_SRC}/haptics.c
     ${BLUEWAKE_HOST_SRC}/draw_tags.c
     ${BLUEWAKE_HOST_SRC}/forest_water.c
     ${BLUEWAKE_HOST_SRC}/hd_look.c
     ${BLUEWAKE_HOST_SRC}/fps_watch.c
+    ${BLUEWAKE_HOST_SRC}/perf_monitor.c
     ${BLUEWAKE_HOST_SRC}/game_options.c
     ${BLUEWAKE_HOST_SRC}/settings_menu.cpp
     ${BLUEWAKE_HOST_SRC}/desktop_menu.cpp
     ${BLUEWAKE_HOST_SRC}/desktop_settings.cpp
     ${BLUEWAKE_HOST_SRC}/texture_pack_menu.cpp
+    ${BLUEWAKE_HOST_SRC}/dolphin_save_menu.cpp
+    ${BLUEWAKE_REPO_ROOT}/apple/ios/src/dolphin_save_import.c
     ${BLUEWAKE_HOST_SRC}/wwhd/formats.cpp
     ${BLUEWAKE_HOST_SRC}/wwhd/addrlib.cpp
     ${BLUEWAKE_HOST_SRC}/wwhd/hd.cpp
@@ -79,7 +107,9 @@ set(BLUEWAKE_HOST_SOURCES
 add_executable(bluewake
     src/linux_entry.c
     src/linux_disc.c
+    src/linux_steam.c
     src/linux_setup.cpp
+    ${BLUEWAKE_REPO_ROOT}/apple/ios/src/disc_import_stages.c
     ${BLUEWAKE_REPO_ROOT}/apple/ios/src/disc_import.c
     src/linux_crash.cpp
     ${BLUEWAKE_HOST_SOURCES})
@@ -95,6 +125,8 @@ if(TARGET imgui)
 endif()
 set_target_properties(bluewake PROPERTIES LINKER_LANGUAGE CXX OUTPUT_NAME bluewake)
 target_include_directories(bluewake PRIVATE
+    ${CMAKE_CURRENT_BINARY_DIR}/generated
+    ${CMAKE_CURRENT_SOURCE_DIR}/src
     ${BLUEWAKE_HOST_SRC}
     ${BLUEWAKE_REPO_ROOT}/windows/src
     ${BLUEWAKE_REPO_ROOT}/apple/ios/src
@@ -157,13 +189,8 @@ target_link_libraries(bluewake_dsp_adapter PUBLIC bluewake_dsp_donor)
 target_compile_definitions(bluewake PRIVATE BLUEWAKE_HAS_DSP_ADAPTER=1)
 target_link_libraries(bluewake PRIVATE bluewake_dsp_adapter)
 
-# Tools the builder runs on the player's disc.
-add_executable(bluewake_disc_extract
-    ${BLUEWAKE_REPO_ROOT}/scripts/ios/disc_extract.c
-    ${BLUEWAKE_REPO_ROOT}/apple/ios/src/disc_import.c)
-target_include_directories(bluewake_disc_extract PRIVATE ${BLUEWAKE_REPO_ROOT}/apple/ios/src)
-
 if(BLUEWAKE_LINUX_REGRESSION_TESTS)
+    include("${BLUEWAKE_REPO_ROOT}/cmake/picto_peek_test.cmake")
     enable_testing()
     # The native-math oracle requires a local player-owned module and remains an
     # explicit build; the synthetic guard and work-pool tests remain public-safe.
@@ -190,6 +217,13 @@ if(BLUEWAKE_LINUX_REGRESSION_TESTS)
     add_executable(bluewake_edge_intercepts_test
         ${BLUEWAKE_REPO_ROOT}/tests/edge_intercepts_test.c
         ${BLUEWAKE_HOST_SRC}/edge_intercepts.c ${BLUEWAKE_HOST_SRC}/game_options.c ${BLUEWAKE_HOST_SRC}/card_runtime.c)
+    add_executable(bluewake_card_state_loaded_test ${BLUEWAKE_REPO_ROOT}/tests/card_state_loaded_test.c)
+    target_include_directories(bluewake_card_state_loaded_test PRIVATE ${BLUEWAKE_HOST_SRC})
+    target_link_libraries(bluewake_card_state_loaded_test PRIVATE gxruntime)
+    set_target_properties(bluewake_card_state_loaded_test PROPERTIES LINKER_LANGUAGE CXX)
+    foreach(_case marker saved kept)
+        add_test(NAME bluewake_card_state_loaded_${_case}_test COMMAND bluewake_card_state_loaded_test ${_case})
+    endforeach()
     foreach(TEST_NAME cycle_domain interrupt_sources delivery_digest composite_dispatch_loop edge_intercepts)
         set(TEST_TARGET bluewake_${TEST_NAME}_test)
         target_include_directories(${TEST_TARGET} PRIVATE
@@ -198,6 +232,17 @@ if(BLUEWAKE_LINUX_REGRESSION_TESTS)
         set_target_properties(${TEST_TARGET} PROPERTIES LINKER_LANGUAGE CXX)
         add_test(NAME ${TEST_TARGET} COMMAND ${TEST_TARGET})
     endforeach()
+
+    # The direct-call check (cmake/composite/direct_calls.h): in this optimized
+    # build the constant addresses take the plain check, as in the game module.
+    add_executable(bluewake_direct_calls_test
+        ${BLUEWAKE_REPO_ROOT}/tests/direct_calls_test.c
+        ${BLUEWAKE_REPO_ROOT}/cmake/composite/direct_calls.c)
+    target_include_directories(bluewake_direct_calls_test PRIVATE
+        ${GXRUNTIME_DIR}/include ${BLUEWAKE_REPO_ROOT}/cmake/composite ${BLUEWAKE_REPO_ROOT}/tests)
+    target_compile_definitions(bluewake_direct_calls_test PRIVATE
+        BLUEWAKE_EDGE_FILTER=1 BW_EDGE_WATCH_INCLUDE="direct_call_watch.inc")
+    add_test(NAME bluewake_direct_calls_test COMMAND bluewake_direct_calls_test)
 
     # Source-only contracts for helpers awaiting whole-module qualification.
     foreach(_variant plain global cache)
@@ -232,6 +277,32 @@ if(BLUEWAKE_LINUX_REGRESSION_TESTS)
         add_test(NAME ${TEST_TARGET} COMMAND ${TEST_TARGET})
     endforeach()
 
+    # The host's gather-writer selection, including Linux's batching default (#531).
+    add_executable(bluewake_gather_host_test
+        ${BLUEWAKE_REPO_ROOT}/tests/gather_host_test.c
+        ${BLUEWAKE_REPO_ROOT}/cmake/composite/gather_pipe.c)
+    target_include_directories(bluewake_gather_host_test PRIVATE
+        ${GXRUNTIME_DIR}/include ${BLUEWAKE_REPO_ROOT}/cmake/composite ${BLUEWAKE_HOST_SRC})
+    target_link_libraries(bluewake_gather_host_test PRIVATE gxruntime)
+    set_target_properties(bluewake_gather_host_test PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME bluewake_gather_host_test COMMAND bluewake_gather_host_test)
+    # Smooth Motion: blending, verdicts, pacing and its overload/verdict counts.
+    add_executable(bluewake_frame_interp_test ${GXRUNTIME_DIR}/graphics/aurora/tests/frame_interp_test.cpp)
+    target_link_libraries(bluewake_frame_interp_test PRIVATE gxruntime GXRuntime::aurora GXRuntime::gxcore)
+    add_test(NAME bluewake_frame_interp_test COMMAND bluewake_frame_interp_test)
+    set_tests_properties(bluewake_frame_interp_test PROPERTIES TIMEOUT 30)
+
+    # Efficient soft effects: which draws take the half-size buffer, their runs,
+    # and that the buffer blended once equals each quad blended in turn.
+    add_executable(bluewake_soft_effects_test ${GXRUNTIME_DIR}/graphics/aurora/tests/soft_effects_test.cpp)
+    target_link_libraries(bluewake_soft_effects_test PRIVATE GXRuntime::gxcore)
+    add_test(NAME bluewake_soft_effects_test COMMAND bluewake_soft_effects_test)
+    set_tests_properties(bluewake_soft_effects_test PROPERTIES TIMEOUT 30)
+
+    add_executable(bluewake_linux_steam_test ${BLUEWAKE_REPO_ROOT}/tests/linux_steam_test.c)
+    add_test(NAME bluewake_linux_steam_test COMMAND bluewake_linux_steam_test)
+    set_tests_properties(bluewake_linux_steam_test PROPERTIES TIMEOUT 30)
+
     add_executable(bluewake_linux_disc_test ${BLUEWAKE_REPO_ROOT}/tests/linux_disc_test.c)
     target_include_directories(bluewake_linux_disc_test PRIVATE ${BLUEWAKE_HOST_SRC} ${BLUEWAKE_REPO_ROOT}/apple/ios/src)
     target_link_libraries(bluewake_linux_disc_test PRIVATE gxruntime GXRuntime::aurora xxhash)
@@ -246,6 +317,20 @@ if(BLUEWAKE_LINUX_REGRESSION_TESTS)
     set_target_properties(bluewake_disc_space_test PROPERTIES LINKER_LANGUAGE CXX)
     add_test(NAME bluewake_disc_space_test COMMAND bluewake_disc_space_test)
     set_tests_properties(bluewake_disc_space_test PROPERTIES TIMEOUT 30)
+
+    add_executable(bluewake_disc_import_cancel_test
+        ${BLUEWAKE_REPO_ROOT}/tests/disc_import_cancel_test.c)
+    target_include_directories(bluewake_disc_import_cancel_test PRIVATE
+        ${BLUEWAKE_REPO_ROOT}/apple/ios/src)
+    set_target_properties(bluewake_disc_import_cancel_test PROPERTIES LINKER_LANGUAGE CXX)
+    add_test(NAME bluewake_disc_import_cancel_test COMMAND bluewake_disc_import_cancel_test)
+    set_tests_properties(bluewake_disc_import_cancel_test PROPERTIES TIMEOUT 60)
+
+    add_executable(bluewake_disc_import_stages_test
+        ${BLUEWAKE_REPO_ROOT}/tests/disc_import_stages_test.c
+        ${BLUEWAKE_REPO_ROOT}/apple/ios/src/disc_import_stages.c)
+    target_include_directories(bluewake_disc_import_stages_test PRIVATE ${BLUEWAKE_REPO_ROOT}/apple/ios/src)
+    add_test(NAME bluewake_disc_import_stages_test COMMAND bluewake_disc_import_stages_test)
 
     add_executable(bluewake_crash_text_test ${BLUEWAKE_REPO_ROOT}/tests/crash_text_test.c)
     add_test(NAME bluewake_crash_text_test COMMAND bluewake_crash_text_test)
@@ -263,10 +348,31 @@ if(BLUEWAKE_LINUX_REGRESSION_TESTS)
     target_compile_features(bluewake_settings_table_test PRIVATE cxx_std_20)
     add_test(NAME bluewake_settings_table_test COMMAND bluewake_settings_table_test)
 
+    add_executable(bluewake_texture_pack_status_test ${BLUEWAKE_REPO_ROOT}/tests/texture_pack_status_test.cpp)
+    target_compile_features(bluewake_texture_pack_status_test PRIVATE cxx_std_20)
+    add_test(NAME bluewake_texture_pack_status_test COMMAND bluewake_texture_pack_status_test)
+
+    add_executable(bluewake_perf_monitor_platform_test
+        ${BLUEWAKE_REPO_ROOT}/tests/perf_monitor_platform_test.cpp
+        ${BLUEWAKE_HOST_SRC}/perf_monitor.c)
+    target_compile_features(bluewake_perf_monitor_platform_test PRIVATE cxx_std_20)
+    target_include_directories(bluewake_perf_monitor_platform_test PRIVATE ${BLUEWAKE_HOST_SRC})
+    target_compile_options(bluewake_perf_monitor_platform_test PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(bluewake_perf_monitor_platform_test PRIVATE ${CMAKE_DL_LIBS})
+    add_test(NAME bluewake_perf_monitor_platform_test COMMAND bluewake_perf_monitor_platform_test)
+    set_tests_properties(bluewake_perf_monitor_platform_test PROPERTIES TIMEOUT 30)
+
     add_executable(bluewake_settings_file_test ${BLUEWAKE_REPO_ROOT}/tests/settings_file_test.cpp)
     target_compile_features(bluewake_settings_file_test PRIVATE cxx_std_20)
     target_include_directories(bluewake_settings_file_test PRIVATE ${GXRUNTIME_DIR}/graphics/aurora/include)
     add_test(NAME bluewake_settings_file_test COMMAND bluewake_settings_file_test)
+
+    add_executable(bluewake_input_remap_test ${BLUEWAKE_REPO_ROOT}/tests/input_remap_test.cpp)
+    target_compile_features(bluewake_input_remap_test PRIVATE cxx_std_20)
+    target_include_directories(bluewake_input_remap_test PRIVATE ${GXRUNTIME_DIR}/graphics/aurora/include)
+    target_link_libraries(bluewake_input_remap_test PRIVATE ${AURORA_SDL3_TARGET})
+    add_test(NAME bluewake_input_remap_test COMMAND bluewake_input_remap_test)
+    set_tests_properties(bluewake_input_remap_test PROPERTIES TIMEOUT 15)
 
     add_executable(bluewake_save_state_test ${BLUEWAKE_REPO_ROOT}/tests/save_state_test.c ${BLUEWAKE_HOST_SRC}/save_state.c)
     target_include_directories(bluewake_save_state_test PRIVATE ${BLUEWAKE_HOST_SRC})

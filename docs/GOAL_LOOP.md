@@ -1,6 +1,6 @@
 # What we're doing
 
-The dated plan, and the five-step loop every session follows. Owner: Chris. Updated October 29, 2026. The ranked
+The dated plan, and the five-step loop every session follows. Owner: Chris. Updated December 13, 2026. The ranked
 backlog is [PRIORITIES.md](PRIORITIES.md), the speed strategy and its runbook are [PERFORMANCE.md](PERFORMANCE.md),
 and the standards everything is held to are in [DIRECTION.md](DIRECTION.md). The daily sections from October 11 to
 15, with every measurement, are kept in [status/GOAL_LOOP_2026-10-15.md](status/GOAL_LOOP_2026-10-15.md).
@@ -30,6 +30,98 @@ The full reasoning is in [PERFORMANCE.md](PERFORMANCE.md#the-plan). In short:
 | 1. Lean what we have, and catch up with Elliott | 0.7.0 and the next two weeks | Lean block copies (the default since 0.7.0), draw fusion, his faster loads and natives rounds 4, 5 and 7, his upload changes, hidden symbols, Smooth Motion pacing | Faster on the benchmark, and the game plays the same |
 | 2. Behavior, not cycles | 0.8 (weeks) | Lighter timing, natives that remove round trips, cached display lists | The benchmark, and plays the same |
 | 3. Follow the decompilation | Months | Natives compiled from its source, drawing at the GX/J3D API level, matched scenes ported | Each piece checked against the recompilation |
+
+## December 13 — 0.14.0, build 16 published
+
+Chris confirmed `884b1d8dc137cf36ab14db37888144c980e230f2` as the replacement freeze. It adds only the
+keyboard Swap fix (#703) to `e90ebaca` and keeps RecompCore `a91a816ad7`. Main includes the later Picto Box
+change. The public tag points to the freeze commit.
+
+The [desktop results](status/WINDOWS_BUILD_0.14.0.md) and [release record](status/RELEASE_0.14.0.md)
+are merged (#704, #705). All five downloads match the public checksums. The pre-tag PadMint player check
+passed in 2 h 49 min 11 s. After [PadMint #326](https://github.com/chrissotraidis/padmint/pull/326)
+fixed the help-link audit, the public player check passed in 1 h 43 min 24 s. Both used Apple Python 3.9.6.
+The player guides are live (#706). Two Windows hands-on checks remain unverified, covering
+controller shortcuts and right-stick behavior, and the Distance blur starts arrow/D-pad step.
+
+Highlights since 0.13.0: the Wind
+Waker-styled desktop settings menu (#618), Mods › HUD & Dynamic HUD (#695, #675), render resolution up to 8x (#680,
+#544), opt-in art fixes for low-linked modules (#584, #545), full keyboard remapping with Swap/Clear (#686, #692,
+#683), controller Back+X/Y save-state hotkeys (#687, #357), the bomb/dialogue right-stick zoom-latch fix (#691, #644),
+texture pack load status across desktop/iOS/Android (#696, #336), F9 Windows GPU/APU & macOS IOKit performance counters
+(#697, #535), the Smooth Motion quit-crash fix (#685, #656), RecompLauncher packaging & `RECOMPLAUNCHER_DATA` (#694,
+#671), Linux SteamOS library shortcut (#626, #581), Android performance panel (#559) & HD texture importer (#347), and
+builder/packager fixes (#681, #684, #698, #699). The [release record](status/RELEASE_0.14.0.md) lists every change and
+check.
+
+| Next, in order | Evidence and scope | Done when |
+| --- | --- | --- |
+| Release follow-up | [Release checklist](RELEASING.md#after-publishing), steps 11–12 | Ask reporters to confirm fixes and check new reports December 14 and around December 16 |
+| Next release (0.15.0): #677, #648, #551 (#342 already merged post-freeze as `d9dd8220`) | #677 (Less input delay; Windows D3D12 verified Dec 11, needs author rebase); #648 (menu translations + `pt-br.txt`, needs rebase after #618); #551 (`GXSetDrawDone` overlap after `RecompCore#75`) | Rebased / decided, checked, then merged |
+
+## December 1: 0.13.0 published
+
+0.13.0 (build 15) is out, from `c4167ab`. The Windows zip and the AppImage from Chris's PC (#673) passed the release
+gate on the Mac, and every file downloads without signing in and matches `SHA256SUMS`. README and the guides name
+its downloads (#641). The [release record](status/RELEASE_0.13.0.md#after-publishing) has the checks after
+publishing. The reporters of #621, #657, #620, #619, #336 and #535 were asked to confirm.
+
+| Next, in order | Evidence and scope | Done when |
+| --- | --- | --- |
+| Reports since publishing | Every issue and comment since December 1, PadMint's issues and Discord (RELEASING.md line 11) | Read on December 2 and about December 4, each report recorded |
+| Distance blur starts by keyboard and controller | Scripted arrow presses didn't move the slider on Windows build 15; a person with a keyboard or controller hasn't tried it | Tried by hand on Windows or a Mac: it moves 0.25x a press, or an issue is opened |
+| #657, the stop leaving the pirate ship at Windfall | Very likely #621's trim on a build before #653; asked again on 0.13.0 | The reporter's run on 0.13.0 |
+| Next release: #648, #626, #559, #584 | Each needs one check named on its pull request (a menu on a screen, the Deck run, a phone run, a rebase with hook id 8) | Checked, then merged |
+
+## November 28: 0.13.0, build 15
+
+0.13.0 (build 14) was never published. By the time its Windows and Linux files were ready, `main` had the fix for the
+door freeze (#653, #621) and more contributor work, so Chris decided to keep the version and freeze it again as build
+15. The second contents pull request (#666) brought #665, #662, #655, #658, #661, #649, #654 and #660, with RecompCore's
+second batch (RecompCore#70: #67, #68, #69, all opt-in). The [release record](status/RELEASE_0.13.0.md) lists everything
+in 0.13.0 and what wasn't checked by hand.
+
+| Next, in order | Evidence and scope | Done when |
+| --- | --- | --- |
+| The Apple-side files and PadMint's player check | The release record, lines 3 to 5, on the Mac from the freeze commit | The draft holds build 15's IPA, source zip and `padmint.json`, and the player check has passed |
+| The Windows zip and the Linux AppImage | [WINDOWS_BUILD_0.13.0.md](status/WINDOWS_BUILD_0.13.0.md), build 15, on Chris's PC | Both uploaded to the v0.13.0 draft and their results merged |
+| Publication | The record's lines before tagging all have a status | Chris publishes; then #641 and the record's lines 8 to 12 |
+| #657, the stop leaving the pirate ship at Windfall | Very likely #621's trim (`0x4281FFFE` is 65.0) on a build before #653; asked on the issue | The reporter's save state on a build with #653 |
+| Next release: #648, #626, #559, #584 | Each needs one check named on its pull request (a menu on a screen, the Deck run, a phone run, a rebase with hook id 8) | Checked, then merged |
+
+## November 22: 0.13.0 (build 14, not published)
+
+Every open pull request and issue was read and reviewed on GitHub. Eighteen pull requests went into `main` together
+(#636), with RecompCore's batch merged as RecompCore#66: the heat haze and the Picto Box in Dragon Roost Cavern, the
+heart and the HD look's shading in Smooth Motion, Wind Waker HD's light (#533), the cheaper HD effects (#586), the
+texture pack count (#627), the ultrawide presets (#623), no heart pulsing (#628), five save state slots (#632), the
+boat's zoom and Sail on Z (#633, #634), and the Windows zip's stage select names (#616). A Mac build matched 0.12.0's
+frames with the defaults and its 31 benchmark checkpoints, and stayed within 2.4% of its speed (the
+[contents](https://github.com/chrissotraidis/bluewake/pull/636) have the numbers).
+
+| Next, in order | Evidence and scope | Done when |
+| --- | --- | --- |
+| The Windows zip and the Linux AppImage | [WINDOWS_BUILD_0.13.0.md](status/WINDOWS_BUILD_0.13.0.md), on Chris's PC from the freeze commit | Both uploaded to the v0.13.0 draft and their results merged |
+| Release gate and publication | The 0.13.0 release record (`status/RELEASE_0.13.0.md`, its own pull request): the Apple-side artifacts, PadMint's player check with the checkout | Every line before tagging has a status; Chris publishes |
+| #629, speed up while a key is held | Changes requested: the right stick's click is the zoom, first person and a remappable button | Changed, then merged for 0.13.0 or the next release |
+| #584, the art fixes for the modules linked low | Needs a rebase: hook id 6 is #589's, and #623's variants | Rebased and checked on a Mac, off by default |
+| #621, a freeze leaving Dragon Roost Cavern's room 9 | A heap header overwritten 4 bytes past a `d_a_door10`; the reporter offered to test | The write's retrace and PC, from the reporter's heap watch |
+
+
+## November 16: Linux CI signing-key download
+
+The 0.12.0 release-record CI stopped twice before compiling source because the
+LLVM signing-key download exited with a network error. The Linux build image now
+uses curl with bounded retries and visible errors for that download, followed by
+the existing pinned-fingerprint check. The Linux workflow validates the image
+and host build; no tool versions or published release files change.
+
+## November 16: 0.12.0 post-publication build check
+
+The fresh PadMint player check against public 0.12.0 passed on the Mac with Apple
+Python 3.9.6, local training and an empty PadMint folder (84.7 minutes). The earlier
+disk-space stop is resolved. The [release record](status/RELEASE_0.12.0.md#after-publishing)
+has the exact source and validation scope; physical-device gaps remain unchanged.
 
 ## October 29: PadMint's Python 3.9 build failure
 
@@ -124,7 +216,7 @@ jslay88), its replay generated at build time from the player's own translation; 
 
 ### Waiting on contributors
 
-- **jslay88, Elliott Tate:** hashes from a BlueWake module, so the natives can be hooked one set at a time.
+- **jslay88:** hashes from a BlueWake module, so the natives can be hooked one set at a time.
 - **pdale-boop:** #368 in five pull requests (Chris builds each on the Mac); #371 rebased on `bluewake-next`;
   a Windows HD import.
 - **LiquidAzir:** a Bluetooth controller with the D-pad option; other phones are welcome from anyone.

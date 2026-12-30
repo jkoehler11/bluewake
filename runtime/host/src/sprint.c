@@ -31,9 +31,16 @@ enum {
 
 static CPUState* g_cpu;
 static atomic_bool g_touch_down;
+static atomic_int g_sprint_key = SDL_SCANCODE_LSHIFT;
+static atomic_int g_sprint_alt_key = SDL_SCANCODE_RSHIFT;
 
 void bluewake_sprint_touch(bool down) {
     atomic_store_explicit(&g_touch_down, down, memory_order_relaxed);
+}
+
+void bluewake_sprint_set_keys(int primary_scancode, int secondary_scancode) {
+    atomic_store_explicit(&g_sprint_key, primary_scancode, memory_order_relaxed);
+    atomic_store_explicit(&g_sprint_alt_key, secondary_scancode, memory_order_relaxed);
 }
 static double g_factor = 1.5; // BLUEWAKE_SPRINT_SPEED; 1 or less: off
 static bool g_sprinting;
@@ -78,8 +85,21 @@ void bluewake_sprint_reload(void) {
     }
 }
 
+// The parameters as the disc has them: read once, from the game's data before
+// it runs (a save state loaded later may hold them scaled, by a sprint under
+// way where it was taken), or else at the first retrace they look right.
+static void read_base(CPUState* cpu) {
+    const float speed = read_f32(cpu, kMaxSpeed), rate = read_f32(cpu, kRunAnimRate);
+    if (!(speed > 1.0f && speed < 100.0f && rate > 0.1f && rate < 20.0f))
+        return;
+    g_base_speed = speed;
+    g_base_rate = rate;
+    g_have_base = true;
+}
+
 void bluewake_sprint_attach(CPUState* cpu) {
     g_cpu = cpu;
+    read_base(cpu);
     read_factor();
     const char* trace = getenv("BLUEWAKE_SPRINT_TRACE");
     g_trace = trace != NULL && trace[0] == '1';
@@ -95,11 +115,13 @@ static bool shift_held(void) {
         return true;
     if (g_retrace >= g_test_start && g_retrace < g_test_start + g_test_length)
         return true;
+    const int primary = atomic_load_explicit(&g_sprint_key, memory_order_relaxed);
+    const int secondary = atomic_load_explicit(&g_sprint_alt_key, memory_order_relaxed);
     int count = 0;
     const bool* keys = SDL_GetKeyboardState(&count);
     return keys != NULL &&
-           ((count > SDL_SCANCODE_LSHIFT && keys[SDL_SCANCODE_LSHIFT]) ||
-            (count > SDL_SCANCODE_RSHIFT && keys[SDL_SCANCODE_RSHIFT]));
+           ((primary > SDL_SCANCODE_UNKNOWN && primary < count && keys[primary]) ||
+            (secondary > SDL_SCANCODE_UNKNOWN && secondary < count && keys[secondary]));
 }
 
 // Any connected controller: its left stick's click, and how far that stick is
@@ -144,6 +166,19 @@ static bool pad_sprint(void) {
     return g_pad_sprint;
 }
 
+// A save state was loaded: its game holds Link's speed as the run that took it
+// left it, sprinting or not. It goes back to the disc's, and a sprint still
+// held starts again at the next retrace.
+void bluewake_sprint_state_loaded(CPUState* cpu, bool reapply) {
+    if (reapply && g_have_base) {
+        write_f32(cpu, kMaxSpeed, g_base_speed);
+        write_f32(cpu, kRunAnimRate, g_base_rate);
+    }
+    g_sprinting = false;
+    g_pad_sprint = false;
+    g_stick_idle = 0;
+}
+
 void bluewake_sprint_retrace(void) {
     ++g_retrace;
     CPUState* cpu = g_cpu;
@@ -153,15 +188,10 @@ void bluewake_sprint_retrace(void) {
         g_pad_sprint = false;
         return;
     }
-    if (!g_have_base) {
-        // The parameters as the disc has them (once the game is loaded).
-        const float speed = read_f32(cpu, kMaxSpeed), rate = read_f32(cpu, kRunAnimRate);
-        if (!(speed > 1.0f && speed < 100.0f && rate > 0.1f && rate < 20.0f))
-            return;
-        g_base_speed = speed;
-        g_base_rate = rate;
-        g_have_base = true;
-    }
+    if (!g_have_base)
+        read_base(cpu);
+    if (!g_have_base)
+        return;
     const bool pad = pad_sprint();
     const bool sprint = shift_held() || pad;
     if (sprint != g_sprinting) {

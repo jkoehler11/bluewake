@@ -34,6 +34,10 @@ option faster_ballad       13 on  Faster Ballad of Gales
 option invert_camera_x     14 off Invert camera left and right
 option reveal_sea_chart    15 off Reveal the full sea chart (new games)
 option sea_compass         16 off Correct the sea compass (east and west)
+option hd_triforce         17 off Shorter Triforce quest, as in Wind Waker HD
+option no_heart_pulse      18 off No heart pulsing (the gauge holds still)
+option hd_wallet           20 off A 500 Rupee wallet from the start, as in Wind Waker HD
+option hud                 19 off The HUD settings (not in this list: on with the mod)
 
 # Instant text: every message draws at once and its timed waits are dropped
 # (native: the message data is patched in memory once it is loaded), and holding
@@ -50,10 +54,13 @@ site 0x80213858 instant_text insn 0x88030031   # dMsg_finishProc
 # Swift Sail: the wind turns to blow from behind the boat whenever the sail is
 # up (native, after KoRL's sail sound call), the boat sails twice as fast,
 # speeds up faster and brakes harder (Brisk Sail brakes harder still; the native
-# braking reads which). Brisk Sail turns these sites on too.
+# braking reads which). Brisk Sail turns these sites on too. At twice the speed
+# the boat's spring onto the swells overshoots and he sank up to 60 units, the
+# sea showing through the deck; the native hook in setYPos keeps him within 12.
 hook  d_a_ship.rel+0xBA00 swift_sail before 3    # b (after bl setShipSailState)
 hook  d_a_ship.rel+0x3A74 swift_sail before 4    # bl cLib_addCalc: braking with A
 hook  d_a_ship.rel+0x3BC8 swift_sail before 5    # bl cLib_addCalc: braking when idle
+hook  d_a_ship.rel+0x2788 swift_sail before 7    # lfs f1, 0x10C(r31) in setYPos, after his height is held to the water
 site  d_a_ship.rel+0x3A7C swift_sail insn 0xC03F0044   # lfs f1, 0x154(r31): cruising speed 10 -> 30
 site  d_a_ship.rel+0x2DD0 swift_sail insn 0xC06401A4   # lfs f3, 0xEC(r4): acceleration 0.1 -> 0.2
 site  d_a_ship.rel+0x2E18 swift_sail insn 0xC07F0008   # lfs f3, 0x80(r31): 5 -> 10
@@ -155,3 +162,39 @@ site 0x8005B2CC reveal_sea_chart insn 0x38800001 # li r4, 0 -> 1
 # compass rose, so the rose turns the opposite way to the boat. North and south
 # still line up; east and west are swapped.
 site 0x801FD37C sea_compass insn 0x60000000 # neg r0, r0: the heading's sign
+
+# Shorter Triforce quest (BlueWake's own; Better Wind Waker has no such
+# setting): as in Wind Waker HD, the chests that held Triforce Charts 2, 4, 6,
+# 7 and 8 (the Cabana, the Ghost Ship, Savage Labyrinth floor 30, the Stone
+# Watcher and Overlook caves) hold their Triforce Shards instead, so only
+# Charts 1, 3 and 5 still need Tingle and a salvage. Native: daTbox_c::
+# actionOpenWait reads the chest's item from its params into r4 just before
+# fopAcM_createItemForTrBoxDemo, and the hook swaps chart for shard there, so
+# the game shows the shard's own get-item demo.
+hook d_a_tbox.rel+0x2764 hd_triforce after 6     # rlwinm r4, r0, 24, 24, 31: the chest's item
+
+# No heart pulsing (BlueWake's own; Better Wind Waker has no such setting).
+# dMeter_heartLightMove animates a copy of the newest heart through
+# fopMsgM_valueIncrease: its alpha falls as its scale grows, which is the beat
+# the gauge runs all the time and twice as fast at one heart or less, where it
+# reads as the low-health warning. The nop drops the fade, so the copy keeps the
+# zero alpha dMeter_heartInit leaves it with and is never drawn; the heart's own
+# panes are drawn as before.
+site 0x801F12A4 no_heart_pulse insn 0x60000000 # bl fopMsgM_setNowAlpha: the beat's fade
+
+# A 500 Rupee wallet from the start (BlueWake's own; Better Wind Waker has no
+# such setting): as in Wind Waker HD, the first wallet holds 500 Rupees instead
+# of 200; the two upgrades still hold 1000 and 5000. dMeter_rupyMove caps the
+# Rupees at the wallet's size, and Beedle's Shop Ship (daNpc_Bs1) works out
+# how many Rupees fit when he buys Spoils; each picks the size from the
+# wallet. The counter shows three digits for the first wallet, enough for 500.
+site 0x801FC360 hd_wallet insn 0x380001F4              # li r0, 200 -> 500: the Rupee cap
+site d_a_npc_bs1.rel+0x1138 hd_wallet insn 0x380001F4  # li r0, 200 -> 500: room in the wallet
+site d_a_npc_bs1.rel+0x11A8 hd_wallet insn 0x380001F4  # li r0, 200 -> 500: what he pays
+
+# The HUD (BlueWake's own, #675): each corner shown or hidden, and a dynamic
+# HUD that fades the corners out when nothing needs them (game_options.c,
+# hook_hud). dMeter_gaugeAlpha is the meter's last step each game frame: every
+# pane's alpha is decided by then, and it is about to apply the hearts' and
+# magic's. The hook is after its prologue, with r3 still the meter.
+hook 0x801FA548 hud before 9                    # stfd f31, 0x50(r1) in dMeter_gaugeAlpha

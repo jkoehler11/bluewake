@@ -13,7 +13,8 @@ In the settings (F1): **Developers' stage select (F7)**, under **Gameplay** on e
 off by default and takes effect the next time BlueWake starts.
 
 The Linux and Windows builders put the English names in a `stage_select` folder beside the app, and
-BlueWake finds them there. On a Mac, set `BLUEWAKE_STAGE_SELECT_NAMES=<repository>/config/stage_select`
+BlueWake finds them there; the Linux AppImage carries them the same way, beside its executable, and so does the
+Windows download (through 0.12.0 its zip left them out, and F7 showed the game's Japanese names). On a Mac, set `BLUEWAKE_STAGE_SELECT_NAMES=<repository>/config/stage_select`
 for them; without it the menu shows its Japanese names.
 
 `BLUEWAKE_STAGE_SELECT=1` in the environment still turns it on, whatever the toggle says, so existing
@@ -46,8 +47,12 @@ was worse: the game either retried on its own forever or called the card damaged
 your file is exactly as it was before you opened the menu. Save first: nothing after opening it can be
 kept, including the save the game offers after the credits (the one that starts the Second Quest).
 Save states (F5) don't get around it. A state taken after the stage select was used still can't be
-saved from when it's loaded later, even after a restart: the rewritten message is in the game's memory
-the state holds, and BlueWake looks for it whenever the game mounts the card.
+saved from when it's loaded later, even after a restart: the state records that saving was off, and
+loading it turns saving off at once (for a state from an older build, BlueWake finds the rewritten
+message in the game's memory the state holds). Loading a state never turns saving back on.
+
+A save state also keeps whether a file was going and, from inside the stage select, the way back, so F7
+works straight after loading one, even in a session where no file was started first.
 
 So that this never costs you progress, **F7 during play asks first**: "Go to the stage select?", with
 **Cancel** (Esc, or B on a controller; it has the focus) and **Go to the stage select** (or F7 again).

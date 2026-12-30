@@ -44,6 +44,12 @@
 #   --behaviour-timing        with --combined-optimizations: every block prepaid, a timer or
 #                             interrupt lands at the next block's start, the budget checked at loops
 #                             (behaviour_timing.py --loop-checks)
+#   --fp-checks               with --lean-blocks: one FP-available test per stretch of a prepaid
+#                             copy (fp_checks.py, #553); part of the default set
+#   --no-fp-checks            the default set without fp_checks.py
+#   --direct-gate             train with the direct-call gate open (BLUEWAKE_DIRECT_GATE=1, #552);
+#                             the default for --platform macos, where the game opens it
+#   --no-direct-gate          train with the gate closed; the module is the same either way
 #   --identity NAME           codesign identity, e.g. "Apple Development: You (TEAMID)"
 #   --profile FILE            device provisioning profile (with --identity)
 #   --install DEVICE          install with devicectl after signing (needs --identity)
@@ -79,6 +85,7 @@ composite_pgo=()
 # -O2 always: -O1 compiled in 47 min instead of 80 but held only 26 FPS
 # on an iPad Pro (M2) at Outset (docs/BUILDER.md), so there is no quick option.
 device_cpu=apple-a13 opt_level=2 mods=1 accept_new=0 source_only=0 use_pgo=1 tiered=1 lean_arg="" lean_memory=0 lean_deadlines=0 behaviour_timing=0
+fp_checks=auto direct_gate=auto
 
 die() { echo "builder: $*" >&2; exit 1; }
 step() { echo; echo "==> $*"; }
@@ -102,6 +109,10 @@ while [ $# -gt 0 ]; do
         --lean-memory) lean_memory=1; module_options_named=1; shift ;;
         --lean-deadlines) lean_deadlines=1; module_options_named=1; shift ;;
         --behaviour-timing) behaviour_timing=1; module_options_named=1; shift ;;
+        --fp-checks) fp_checks=1; module_options_named=1; shift ;;
+        --no-fp-checks) fp_checks=0; shift ;;
+        --direct-gate) direct_gate=1; shift ;;
+        --no-direct-gate) direct_gate=0; shift ;;
         --conservative) conservative=1; shift ;;
         --identity) identity=$2; shift 2 ;;
         --profile) profile=$2; shift 2 ;;
@@ -130,12 +141,22 @@ if [ "$conservative" -eq 1 ]; then
     [ "$module_options_named" -eq 0 ] || die "--conservative builds without the module preparations; leave out the others"
 elif [ "$module_options_named" -eq 0 ] && [ "$app_only" -eq 0 ] && { [ "$platform" = macos ] || [ "$platform" = ios ]; }; then
     module_optimizations=combined-v1 lean_arg=--lean lean_memory=1 lean_deadlines=1 behaviour_timing=1
+    [ "$fp_checks" = 0 ] || fp_checks=1
+fi
+[ "$fp_checks" = 1 ] || fp_checks=0
+# The Mac opens the direct-call gate by default (#552), so its training does too; iPhone and
+# iPad keep it closed until it is measured there.
+if [ "$direct_gate" = auto ]; then
+    if [ "$platform" = macos ] && [ "$conservative" -eq 0 ]; then direct_gate=1; else direct_gate=0; fi
 fi
 if [ "$module_optimizations" != none ]; then
     [ "$platform" = macos ] || [ "$platform" = ios ] || die "--combined-optimizations is for --platform macos or ios"
     [ "$app_only" -eq 0 ] || die "--combined-optimizations needs a personal build (it changes the game module)"
 fi
 [ -z "$lean_arg" ] || [ "$module_optimizations" != none ] || die "--lean-blocks needs --combined-optimizations"
+if [ "$fp_checks" -eq 1 ]; then
+    [ -n "$lean_arg" ] || die "--fp-checks needs --lean-blocks"
+fi
 if [ "$lean_memory" -eq 1 ]; then
     [ -n "$lean_arg" ] || die "--lean-memory needs --lean-blocks"
     lean_arg="$lean_arg --lean-memory"
@@ -148,6 +169,7 @@ if [ "$behaviour_timing" -eq 1 ]; then
     [ "$module_optimizations" != none ] || die "--behaviour-timing needs --combined-optimizations"
     lean_arg="$lean_arg --behaviour-timing"
 fi
+[ "$fp_checks" -eq 0 ] || lean_arg="$lean_arg --fp-checks"
 if [ "$platform" = macos ]; then
     [ -z "$ipa$published_app$profile$install_device" ] || die "macOS produces a local .app; --ipa, --app, --profile and --install are device-only"
 fi
@@ -165,11 +187,21 @@ profile_file=$root/scripts/builder/profiles/$game.sh
 [ "$PROFILE_HAS_MODS" = 1 ] || mods=0
 # Profile-guided optimization profiles that ship with the game profile (they
 # cover only the port's own code; docs/BUILDER.md). Explicit files replace them.
+# They are in LLVM's indexed profile format 12, which an older Xcode can't read
+# (Xcode 16 stops with "unsupported instrumentation profile format version",
+# #682). There the build leaves them out and says so.
+bundled_profile_readable() {
+    xcrun llvm-profdata show "$root/$1" >/dev/null 2>&1 && return 0
+    echo "warning: this Xcode can't read the bundled optimization profile $1, so the build leaves it out (about 5 percent slower on the iPad). A newer Xcode reads it."
+    return 1
+}
 if [ "$use_pgo" -eq 1 ]; then
-    if [ ${#composite_pgo[@]} -eq 0 ] && [ -n "${PROFILE_COMPOSITE_PGO:-}" ]; then
+    if [ ${#composite_pgo[@]} -eq 0 ] && [ -n "${PROFILE_COMPOSITE_PGO:-}" ] &&
+       bundled_profile_readable "$PROFILE_COMPOSITE_PGO"; then
         composite_pgo=("$root/$PROFILE_COMPOSITE_PGO")
     fi
-    if [ -z "$host_pgo" ] && [ -n "${PROFILE_HOST_PGO:-}" ]; then
+    if [ -z "$host_pgo" ] && [ -n "${PROFILE_HOST_PGO:-}" ] &&
+       bundled_profile_readable "$PROFILE_HOST_PGO"; then
         host_pgo=$root/$PROFILE_HOST_PGO
     fi
 fi

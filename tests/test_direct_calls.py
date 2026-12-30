@@ -69,7 +69,7 @@ SKIP_HARNESS = r"""
 #include "feature_dispatch.h"
 #include "bw_edge_watch.inc"
 bool bluewake_climb_on, bluewake_quick_doors_armed, bluewake_draw_tags_enabled;
-bool bluewake_forest_water_enabled;
+bool bluewake_forest_water_enabled, bluewake_letterbox_armed, bluewake_opening_armed;
 u32 bluewake_forest_water_tree_timer_check;
 static unsigned char watched[0x01800000u / 4u];
 int main(void) {
@@ -82,6 +82,9 @@ int main(void) {
         bluewake_quick_doors_armed = (flags & 2) != 0;
         bluewake_draw_tags_enabled = (flags & 4) != 0;
         bluewake_forest_water_enabled = (flags & 8) != 0;
+        /* Cutscene framing rides along with two of the others' bits. */
+        bluewake_letterbox_armed = flags & 1;
+        bluewake_opening_armed = (flags & 2) != 0;
         /* Anywhere in MEM1, so a timer address the list lacks is covered too. */
         bluewake_forest_water_tree_timer_check = 0x80001234u;
         for (u32 address = 0x80000000u; address < 0x81800000u; address += 4) {
@@ -103,6 +106,25 @@ int main(void) {
 
 
 class DirectPreparationTests(unittest.TestCase):
+    def test_stage_select_fast_contract_covers_every_observed_address(self):
+        stage = (ROOT / 'runtime/host/src/stage_select.h').read_text()
+        host = (ROOT / 'runtime/host/src/main.c').read_text()
+        observer = re.search(
+            r'bluewake_stage_select_observes_body\(u32 address\) \{(.*?)\n\}', stage, re.S)
+        self.assertIsNotNone(observer)
+        observed = set(re.findall(r'address == (BLUEWAKE_STAGE_SELECT_[A-Z_]+)',
+                                  observer.group(1)))
+        # Each observed address is one of the module's known watches (the host's
+        # static assertion ties the two lists), and the host turns all of them on
+        # while the stage select is live.
+        supplied = set(re.findall(r'(BLUEWAKE_STAGE_SELECT_[A-Z_]+) == BW_SKIP_KNOWN_[A-Z_]+', host))
+        self.assertEqual(supplied, observed)
+        self.assertIn('g_skip_fast.base.simple = simple ? 1u | (bluewake_stage_select_live ? BW_SKIP_KNOWN_ALL : 0u) : 0u;', host)
+        skip = (ROOT / 'cmake/composite/direct_skip.h').read_text()
+        known = re.findall(r'#define BW_SKIP_KNOWN_(?!ALL)[A-Z_]+ 0x', skip)
+        self.assertEqual(len(known), len(observed))
+        self.assertIn(f'#define BW_SKIP_KNOWN_ALL 0x{((1 << len(observed)) - 1) << 1:X}u', skip)
+
     def test_direct_and_fixed_cpu_calls_keep_both_boundary_queries(self):
         for source in (CALL, CALL.replace('CPUState* ctx)', 'CPUState* ctx_param)')):
             with self.subTest(fixed='ctx_param' in source):

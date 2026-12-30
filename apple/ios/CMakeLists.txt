@@ -64,6 +64,9 @@ set(BLUEWAKE_HOST_SOURCES
     ${BLUEWAKE_HOST_SRC}/jump_button.c
     ${BLUEWAKE_HOST_SRC}/climb.c
     ${BLUEWAKE_HOST_SRC}/sprint.c
+    ${BLUEWAKE_HOST_SRC}/turbo.c
+    ${BLUEWAKE_HOST_SRC}/letterbox.c
+    ${BLUEWAKE_HOST_SRC}/opening.c
     ${BLUEWAKE_HOST_SRC}/quick_doors.c
     ${BLUEWAKE_HOST_SRC}/haptics.c
     ${BLUEWAKE_HOST_SRC}/draw_tags.c
@@ -101,6 +104,7 @@ endif()
 add_executable(BlueWake MACOSX_BUNDLE
     src/ios_entry.m
     src/disc_import.c
+    src/disc_import_stages.c
     ${BLUEWAKE_PLATFORM_SOURCES}
     ${BLUEWAKE_HOST_SOURCES})
 # The unchanged host keeps its own entry point under another name; the shim

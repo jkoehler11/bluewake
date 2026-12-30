@@ -53,6 +53,8 @@ void bluewake_mouse_camera_install(void);
 void bluewake_mouse_camera_attach(CPUState* cpu);
 // Once per retrace.
 void bluewake_mouse_camera_retrace(void);
+// A save state was loaded: the angles and motion held from before it are dropped.
+void bluewake_mouse_camera_state_loaded(void);
 // At every dispatch boundary (the chassis edge service): at bumpCheck's entry
 // (the camera's wall, ground and water check) the mouse's and the stick's
 // view angles are applied, so the game keeps the eye out of the ground; at
@@ -90,6 +92,11 @@ void bluewake_mouse_camera_reload(void);
 // The Windows options overlay applies these directly and blocks gameplay input.
 void bluewake_mouse_camera_configure(bool enabled, double sensitivity, bool invert_y);
 void bluewake_mouse_camera_block(bool blocked);
+// At the pad latch, after SDL's events were pumped (BLUEWAKE_INPUT_REFRESH): mouse buttons, the wheel and gyro
+// reports apply now instead of at the next present, and are skipped there (early_events.h).
+void bluewake_mouse_camera_take_early_events(void);
+// Events applied early, and seen again at the present and skipped, since the start.
+void bluewake_mouse_camera_early_counts(unsigned* applied, unsigned* skipped);
 // When a menu closes: the controller's buttons, sticks and triggers stay at
 // rest for the game until they have all been let go, so the press that closed
 // the menu (B, or A on a button) doesn't reach the game.

@@ -23,7 +23,12 @@ lean_memory.py) - or a block's main path where it has none - with:
 - each load through gx_ldN (plain RAM), each store through gx_stN or gx_stpN
   (RAM in place, its old bytes kept; or the gather pipe's bytes collected),
   the suffixes the copies store kept; the inline register saves and restores
-  (inline_save_restore_gpr.py) where the budget allows them;
+  (inline_save_restore_gpr.py) where the budget allows them; a lean access
+  (lean_deadlines.py's bw_readN_ato and bw_writeN_ato) as the same gx_ldN or
+  gx_stN with its out-of-line flag and deadline test dropped - a way out of
+  line here is an address the run does not have, which discards it and replays
+  the block in the translation, so the flag cannot change what this native
+  produces (lean_deadlines.py's own argument);
 - the FP arithmetic through native_replay.h's inline paths on the run's FPSCR
   (fadds, fsubs, fmuls, fdivs, fcmpo, ...) and the interpreter's own fctiw,
   frsqrte and frsp;
@@ -51,8 +56,23 @@ import sys
 from pathlib import Path
 
 LEADER = re.compile(
-    r"\nlabel_([0-9A-F]{8}):\n(?:    (?!ctx->pc = |cycle_block_prepaid = )[^\n]*\n)*?"
-    r"(?:    ctx->pc = 0x\1u;\n)?    cycle_block_prepaid = dolrecomp_block_can_precharge\(ctx, (\d+)u\);\n")
+    r"\nlabel_([0-9A-F]{8}):\n"
+    # The native vector leaf's fast path, which prepare_native_vec.py puts at a
+    # vector function's entry: the run replays the translation's own body instead,
+    # which computes the same thing (the leaf is certified against it).
+    r"(?:    /\* bluewake: SDK vector leaf [0-9A-F]{8} \*/\n"
+    r"    if \(bluewake_native_vec_try\(ctx, 0x[0-9A-F]{8}u\)\)\n"
+    r"        goto return_dispatch_[0-9A-F]{8};\n"
+    r"(?:bwend_\d+: ;\n)?)?"
+    r"(?:    (?!ctx->pc = |cycle_block_prepaid = )[^\n]*\n)*?"
+    r"(?:    ctx->pc = 0x\1u;\n)?"
+    r"(?:"
+    r"    cycle_block_prepaid = dolrecomp_block_can_precharge\(ctx, (\d+)u\);\n"
+    r"|"
+    # A block whose whole body is its prepaid copy: the cycles charged up front and
+    # straight to the copy, nothing left on the main path (scripts/windows/fast_blocks.py).
+    r"    cycle_block_prepaid = true;\n    ctx->downcount -= (\d+)u;\n    goto (bwfast_\d+);\n"
+    r")")
 
 
 class Chunk:
@@ -89,8 +109,8 @@ class Chunk:
             body = self.main[m.end():body_end]
             fast = re.search(r"    if \(cycle_block_prepaid\) goto (bwfast_\d+);\n", body)
             self.leaders.append(address)
-            self.blocks[address] = {"cycles": int(m.group(2)), "body": body,
-                                    "copy": fast.group(1) if fast else None}
+            self.blocks[address] = {"cycles": int(m.group(2) or m.group(3)), "body": body,
+                                    "copy": m.group(4) or (fast.group(1) if fast else None)}
         self.next_leader = {a: b for a, b in zip(self.leaders, self.leaders[1:])}
         # bwend_K -> the leader that follows block K's main path.
         self.bwend = {}
@@ -98,6 +118,10 @@ class Chunk:
             m = re.search(r"\nbwend_(\d+): ;", self.blocks[address]["body"])
             if m:
                 self.bwend[m.group(1)] = self.next_leader.get(address)
+        # A block that is all copy has no fall-through, so its bwend label is never
+        # emitted: its key is the block's own index, and it goes to the block after it.
+        for index, address in enumerate(self.leaders):
+            self.bwend.setdefault(str(index), self.next_leader.get(address))
 
     def owns(self, address):
         return self.start <= address < self.start + 0x4000
@@ -141,6 +165,7 @@ class Gen:
 
     def transform(self, native, chunk, leader, text, from_copy):
         out = self.inline_gpr(text) if not native.stops else self.inline_gpr_stops(native, chunk, text)
+        out = self.inline_gpr_frame(out)
         # Nothing after an unconditional transfer (blr, b, bctr) runs; the
         # copies chain the next block's text after it all the same.
         m = re.search(r"\n    // [0-9A-F]{8}: (?:blr|b +0x[0-9A-F]{8}|bctr)\n    \{\n(?:        [^\n]*\n)*    \}\n", out)
@@ -199,6 +224,17 @@ class Gen:
         # Loads and stores.
         out = re.sub(r"bw_read(8|16|32|64)_at\(ctx, 0x[0-9A-F]{8}u, \d+u, ", r"gx_ld\1(&s, ", out)
         out = re.sub(r"bw_write(8|16|32|64)_at\(ctx, (0x[0-9A-F]{8}u), (\d+u), ", r"gx_st\1(&s, \2, \3, ", out)
+        # The same after lean_deadlines.py: the access carries the out-of-line flag in
+        # front of it, and the deadline test it sets follows the instruction. A way out
+        # of line here is an address gx_ldN/gx_stN finds outside RAM and the pipe -
+        # s->bad, the run discarded and the block replayed in the translation - so the
+        # flag and the test it feeds cannot change what this native produces, and the
+        # refund the test would make is one this path never owes (no suffix in a block
+        # exceeds its cycles).
+        out = re.sub(r"bw_read(8|16|32|64)_ato\(&bw_ool, ctx, 0x[0-9A-F]{8}u, \d+u, ", r"gx_ld\1(&s, ", out)
+        out = re.sub(r"bw_write(8|16|32|64)_ato\(&bw_ool, ctx, (0x[0-9A-F]{8}u), (\d+u), ",
+                     r"gx_st\1(&s, \2, \3, ", out)
+        out = self.no_lean_deadline_test(out)
         out = re.sub(r"\bmem_read(8|16|32|64)\(ctx, ", r"gx_ld\1(&s, ", out)
         out = self.plain_stores(out)
         # Paired singles (type 0 by the GQR named; gx_psq_ready at entry).
@@ -273,6 +309,24 @@ class Gen:
                 raise SystemExit(f"{native.name}: block {leader:08X}: unhandled `{bad}`: {line.strip()}")
         return out
 
+    def no_lean_deadline_test(self, text):
+        """lean_deadlines.py's out-of-line flag and the test it gates, dropped:
+        the access in front of it is a gx_ldN/gx_stN now (see transform)."""
+        lines, out, i = text.split("\n"), [], 0
+        while i < len(lines):
+            stripped = lines[i].strip()
+            if stripped == "bool bw_ool = false;":
+                i += 1
+                continue
+            if stripped == "if (__builtin_expect(bw_ool, 0) &&":
+                while i < len(lines) and lines[i].strip() != "}":
+                    i += 1
+                i += 1
+                continue
+            out.append(lines[i])
+            i += 1
+        return "\n".join(out)
+
     def paired(self, text):
         """The paired-single arithmetic and the fused multiply-adds (inline_fp.h's
         bw_fp_ps_*, bw_fp_fma) as native_gx_run.h's forms on the registers'
@@ -343,14 +397,50 @@ class Gen:
         native.boundaries.add(target)
         return f"if (!gx_silent(&s, 0x{target:08X}u))\n        return 0;\n    goto B_{target:08X};"
 
+    def inline_gpr_frame(self, text):
+        """inline_save_restore_gpr.py's frame form (#451): the saved registers through a
+        host pointer to the frame's MEM1 bytes (cmake/composite/inline_gpr.h's
+        bw_inline_gpr_frame: r11 - 4 * (32 - first), lowest register first). Here the
+        same addresses through the run's own memory: a save's stores as gx_stp32 (each
+        clears a matching reservation, as the helper clears it once for the frame), a
+        restore's loads as gx_ld32; a frame that is not MEM1 marks the run bad, which
+        replays the block in the translation. The name is per frame — a native can hold
+        a save and a restore, and inline_gpr inlines both into one scope."""
+        out = []
+        name = None
+        count = 0
+        for line in text.splitlines(keepends=True):
+            m = re.match(r"( +)u8\* const slots = bw_inline_gpr_frame\(ctx, (\d+)u, (?:true|false)\);\n$",
+                         line)
+            if m:
+                first = int(m.group(2))
+                name = f"slots_{count}"
+                count += 1
+                out.append(f"{m.group(1)}const u32 {name} = ctx->gpr[11] - {4 * (32 - first)}u;\n")
+                continue
+            if name is not None:
+                line = re.sub(r"write_be32\(slots \+ (\d+), (\(u32\)ctx->gpr\[\d+\])\);",
+                              lambda mm: f"gx_stp32(&s, 0u, {name} + {mm.group(1)}u, {mm.group(2)});", line)
+                line = re.sub(r"read_be32\(slots \+ (\d+)\)",
+                              lambda mm: f"gx_ld32(&s, {name} + {mm.group(1)}u)", line)
+            out.append(line)
+        return "".join(out)
+
     def inline_gpr(self, text):
         # The inline _savegpr_N/_restgpr_N (inline_save_restore_gpr.py): its
         # cycles and accesses when the budget allows them, then the turn's
         # test, and on to the return address; the routine itself (through the
         # chassis) otherwise, which declines here.
         def save_restore(m):
-            ret, room, cycles, body = m.group(1), m.group(2), m.group(3), m.group(4)
-            return (f"            lr = 0x{ret}u;\n"
+            ret, room, cycles, body = m.group("ret"), m.group("room"), m.group("cycles"), m.group("body")
+            # The translation gates the inline form on bw_direct_call_ready at the call and on
+            # the frame being RAM. The frame is gx_ld32/gx_stp32's business (a frame that is
+            # not MEM1 marks the run bad and replays); the call being ready is a boundary this
+            # native has to honour, or it runs past a boundary the translation stops at.
+            gate = m.group("gate")
+            silent = (f"            if (!gx_silent(&s, 0x{gate}u) || !gx_silent(&s, 0x{ret}u))\n"
+                      f"                return 0; /* the host has something to do there */\n") if gate else ""
+            return (silent + f"            lr = 0x{ret}u;\n"
                     f"            if (!(s.downcount - {room} > -s.budget))\n"
                     f"                return 0; /* the routine itself, through the chassis */\n"
                     f"            s.downcount -= {cycles};\n"
@@ -360,18 +450,26 @@ class Gen:
                     "                return 0;\n"
                     f"            goto label_{ret};\n")
         return re.sub(
-            r"            ctx->lr = 0x([0-9A-F]{8})u;\n"
+            r"            ctx->lr = 0x(?P<ret>[0-9A-F]{8})u;\n"
+            # direct_calls.py and inline_save_restore_gpr.py put the callee's address in the
+            # pc and gate the inline form on the call being ready and on the saved registers'
+            # memory being RAM. The frame is gx_ld32/gx_stp32's business now; the gate is a
+            # boundary, so a host that is not quiet there runs the routine through the
+            # chassis and this native declines (gx_silent) rather than running past it.
+            r"(?:            ctx->pc = 0x[0-9A-F]{8}u;\n)?"
             r"            /\* bluewake: _savegpr/_restgpr inline \(scripts/windows/inline_save_restore_gpr\.py\) \*/\n"
-            r"            if \(ctx->downcount - (\d+) > -\(s64\)DOLRECOMP_C_LOOP_CYCLE_BUDGET\) \{\n"
-            r"                ctx->downcount -= (\d+);\n"
-            r"((?:                (?!ctx->cycle_observation_suffix)[^\n]*\n)*?)"
+            r"(?:            if \(bw_direct_call_ready\(ctx, 0x(?P<gate>[0-9A-F]{8})u\) &&\n"
+            r"                bw_inline_gpr_memory_ready\(ctx, \d+u\)\) \{\n)?"
+            r"            if \(ctx->downcount - (?P<room>\d+) > -\(s64\)DOLRECOMP_C_LOOP_CYCLE_BUDGET\) \{\n"
+            r"                ctx->downcount -= (?P<cycles>\d+);\n"
+            r"(?P<body>(?:                (?!ctx->cycle_observation_suffix)[^\n]*\n)*?)"
             r"                ctx->cycle_observation_suffix = 0u;\n"
-            r"                ctx->pc = 0x\1u;\n"
-            r"                if \(ctx->downcount <= -\(s64\)DOLRECOMP_C_LOOP_CYCLE_BUDGET \|\| ctx->exception != 0u \|\|\n"
-            r"                    \(ctx->cycle_budget > 0 && ctx->downcount <= -ctx->cycle_budget\)\)\n"
-            r"                    return;\n"
-            r"                goto label_\1;\n"
+            r"                ctx->pc = 0x(?P=ret)u;\n"
+            r"                if \(ctx->downcount <= -\(s64\)DOLRECOMP_C_LOOP_CYCLE_BUDGET \|\|[^\n]*\n"
+            r"(?:                    [^\n]*\n)*?                    return;\n"
+            r"                goto label_(?P=ret);\n"
             r"            \}\n"
+            r"(?:            \}\n)?"
             r"            ctx->pc = 0x[0-9A-F]{8}u;\n"
             r"            return;\n", save_restore, text)
 
@@ -405,6 +503,13 @@ class Gen:
                      else "return 0;")
             if after != "return 0;":
                 native.stops_at.add(ret)
+            # The translation's gate is a boundary too: with the host busy at the call or at
+            # the return, the routine runs through the chassis (the stop above), so the
+            # native has to decline there rather than run past it.
+            gate = re.search(r"bw_direct_call_ready\(ctx, 0x([0-9A-F]{8})u\) &&", m.group(0))
+            if gate:
+                native.boundaries |= {int(gate.group(1), 16), ret}
+                cond = f"gx_silent(&s, 0x{gate.group(1)}u) && gx_silent(&s, 0x{ret:08X}u) && {cond}"
             return (f"            if (!({cond})) {{\n{fail}\n            }}\n"
                     f"            lr = 0x{ret:08X}u;\n"
                     f"            s.downcount -= {cycles};\n"
@@ -415,28 +520,36 @@ class Gen:
                     f"            goto label_{ret:08X};\n")
         return re.sub(
             r"            ctx->lr = 0x([0-9A-F]{8})u;\n"
+            r"(?:            ctx->pc = 0x[0-9A-F]{8}u;\n)?"
             r"            /\* bluewake: _savegpr/_restgpr inline \(scripts/windows/inline_save_restore_gpr\.py\) \*/\n"
-            r"            if \(((?:[^{\n]|\n(?! +ctx->downcount -=))*)\) \{\n"
+            r"(?:            if \(bw_direct_call_ready\(ctx, 0x[0-9A-F]{8}u\) &&\n"
+            r"                bw_inline_gpr_memory_ready\(ctx, \d+u\)\) \{\n)?"
+            r"            if \(((?:[^{]|\n(?! +ctx->downcount -=))*)\) \{\n"
             r"                ctx->downcount -= (\d+);\n"
             r"((?:                (?!ctx->cycle_observation_suffix)[^\n]*\n)*?)"
             r"                ctx->cycle_observation_suffix = (\d+)u;\n"
             r"                ctx->pc = 0x\1u;\n"
-            r"                if \(ctx->downcount <= -\(s64\)DOLRECOMP_C_LOOP_CYCLE_BUDGET \|\| ctx->exception != 0u \|\|\n"
-            r"                    \(ctx->cycle_budget > 0 && ctx->downcount <= -ctx->cycle_budget\)\)\n"
-            r"                    return;\n"
+            r"                if \(ctx->downcount <= -\(s64\)DOLRECOMP_C_LOOP_CYCLE_BUDGET \|\|[^\n]*\n"
+            r"(?:                    [^\n]*\n)*?                    return;\n"
             r"                goto label_\1;\n"
             r"            \}\n"
+            r"(?:            \}\n)?"
             r"            ctx->pc = 0x[0-9A-F]{8}u;\n"
             r"            return;\n", save_restore, text)
 
     def calls(self, native, chunk, text):
+        # The gate's address argument: direct_calls.py now asks
+        # bw_direct_call_ready(ctx, <the address the gate is about>), and a prepared
+        # source from before it did has the bare (ctx); both read the same here.
+        GATE = r"bw_direct_call_ready\(ctx(?:, (?:0x[0-9A-F]{8}u|target))?\)"
+
         # A direct call into another chunk (scripts/windows/direct_calls.py).
         def direct(m):
             ret, target = int(m.group(1), 16), int(m.group(2), 16)
             return self.call(native, chunk, target, ret, boundary=True)
         text = re.sub(
             r"            ctx->lr = 0x([0-9A-F]{8})u;\n            ctx->pc = 0x([0-9A-F]{8})u;\n"
-            r"            if \(bw_direct_call_ready\(ctx\)\) \{\n(?:                [^\n]*\n)*?            \}\n"
+            r"            if \(" + GATE + r"\) \{\n(?:                [^\n]*\n)*?            \}\n"
             r"            return;\n", direct, text)
         # A call inside the chunk, with or without the budget test.
         def inner(m):
@@ -462,8 +575,8 @@ class Gen:
                       r"            (?:goto return_dispatch_[0-9A-F]{8};|return;)\n", indirect_call, text)
         # The same through bw_call_translated (direct_calls.py's indirect calls).
         text = re.sub(r"            ctx->lr = 0x([0-9A-F]{8})u;\n            ctx->pc = target;\n"
-                      r"            if \(bw_direct_call_ready\(ctx\) && bw_call_translated\(ctx, target\) &&\n"
-                      r"                ctx->pc == 0x\1u && bw_direct_call_ready\(ctx\)\)\n"
+                      r"            if \(" + GATE + r" && bw_call_translated\(ctx, target\) &&\n"
+                      r"                ctx->pc == 0x\1u && " + GATE + r"\)\n"
                       r"                goto label_\1;\n"
                       r"            return;\n", indirect_call, text)
         # A return (blr, bclr).

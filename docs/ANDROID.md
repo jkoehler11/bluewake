@@ -75,8 +75,9 @@ Adreno), game controllers on Android (they go through SDL, as on Windows), the H
     passed with `--llvm`
   - **macOS (Intel or Apple silicon):** Xcode's command line tools (`xcode-select --install`), Rust (`cargo`,
     which builds `nodtool` to convert an `.rvz`), and `brew install cmake ninja`. No `--llvm`. The NDK's macOS
-    toolchain is a universal binary and runs natively. Builds from an `.rvz` or an `.iso`. Linux hosts take the
-    same path in the code but are untested.
+    toolchain is a universal binary and runs natively. Builds from an `.rvz` or an `.iso`.
+  - **Linux:** Docker, and nothing else: `--ci-container` builds in the Android build container below. The native
+    host path is the same code as the Mac's, but the container is what has been run on Linux.
   - Python 3.10+, Git, CMake 3.25+ (Ninja from the Android SDK's CMake is used if none is on PATH)
 - The Android SDK with the NDK (r27 or newer), build-tools and a platform, and a JDK 17
 - An arm64 Android device on Android 10 (API 29) or newer with Vulkan 1.1. The APK declares API 29, but the
@@ -124,6 +125,7 @@ The steps and their logs (`build/android/logs`) are the Windows builder's, then:
 | `--app-only` | Reuse the compiled game module; rebuild the app and the APK. The module's options are recorded beside it when it is compiled (`composite/module.json`); a request for other module options, behaviour timing either way for one, stops before anything is changed |
 | `--no-mods`, `--source-only` | As the Windows builder's |
 | `--debuggable` | Mark the APK debuggable (it is always profileable by `simpleperf`) |
+| `--ci-container` | Build in the Android build container: no clang, CMake, JDK, Android SDK or NDK on this machine (below) |
 
 **Optimization training on the device.** With `--device SERIAL` the builder does what the Windows builder's
 training does, on the phone: it compiles an instrumented game module (`-O0`, `-fprofile-instr-generate`, a few
@@ -133,6 +135,15 @@ them with the NDK's `llvm-profdata` and compiles the real module with them. A sh
 is written at all. The runs use their own memory card; the player's saves are not touched. The profile is made from
 the game, so it stays in `build/android/pgo-device` and is never shared. The training APK is left installed: put
 the real one back with `install.py`.
+
+**A playback that stops advancing.** Eight minutes with no retrace is not a slow frame, so the builder ends the run
+there instead of waiting out its cap, and writes what the process was doing into the run's directory: `session.log` as
+it stood, `threads.txt` (every thread's state and CPU over five seconds, busiest first, which says which thread is
+spinning) and `stacks.txt` (that thread's backtrace, taken by `run-as` aborting it and reading the crash log's
+tombstone - `debuggerd` is root-only from `adb`, even for a debuggable app). `BLUEWAKE_STALL_SECONDS=180` makes an
+attempt cost three minutes. The training APKs are packaged debuggable for this; the real APK is not. The
+`session-in-progress` marker the app keeps beside the logs is skipped when the builder picks the run's log, and the
+per-run scratch directory is opened up for the app, which cannot write one `adb shell mkdir` leaves behind.
 
 **The app's own training.** The module's training is headless, so it never runs the GX worker's translation or
 the render thread, the app's busiest code (the GX worker is most of a core on the sea). With `--train-app` the
@@ -155,6 +166,42 @@ CPU cycles the app's two busy threads spend per frame (the game thread, about 70
 `libmain.so` is linked with `-Bsymbolic-functions`: its exported functions (the host's, Dawn's and SDL's C entry
 points) were called through the PLT even from within libmain.
 
+### Speed options from the Linux build
+
+The builder prepares the floating-point work from #553 (`fp_checks`) by default, as the Windows and Linux builders do. `--no-fp-checks` builds without it, and `--conservative` leaves it out with the rest.
+
+The direct-call gate from #552 is built into every module but stays closed unless you open it. To try it:
+
+1. Build with `--direct-gate` (and `--device SERIAL`), so the module's training on the phone runs with the gate open.
+2. Install with the gate open: `python scripts/android/install.py --env BLUEWAKE_DIRECT_GATE=1`. That writes the setting to `files/launch.env`, which the app reads when it starts. Install again with `--env ''` to clear it.
+
+Neither has been measured on Android yet.
+
+## Build in a container (no toolchain on this machine)
+
+With Docker on a Linux host, `--ci-container` builds the APK in the project's Android build container instead of
+with the toolchain installed on the machine: no clang, CMake, ninja, JDK or Android SDK has to be there, and the
+toolchain is one pinned set of versions rather than the newest each piece your SDK happens to hold.
+
+```bash
+python3 scripts/android/build.py PATH/TO/GZLE01.iso --out build/android --ci-container
+```
+
+The first run builds `bluewake-android-ci:local` from `scripts/android/Dockerfile` (a few minutes, mostly the JDK
+and the NDK), and later runs reuse the image. It holds Clang, CMake and ninja, JDK 17, and the Android SDK with
+build-tools 36.0.0, platform android-36 and NDK r29. Those versions are `ARG`s at the top of the Dockerfile, so
+moving the toolchain is a one-line diff. `ANDROID_HOME` and `JAVA_HOME` are set in the image, so `--sdk`, `--ndk`
+and `--jdk` are not needed — and are refused with `--ci-container`, since those paths are the host's and would not
+exist in the mount.
+
+The builder mounts this checkout and the output directory writable and the disc read-only, runs as your user, and
+re-runs the same command inside: the Linux host's `scripts/linux/build.py --ci-container` does exactly this. The
+APK, the game files and the logs land in the same places as a host build, owned by you.
+
+Training needs the phone, which the container does not see: train on the host (`--device`, `--train-app`) and pass
+the profile to a container build with `--profile`. On Windows use the toolchain steps above; on Apple silicon the
+image runs under emulation, so a build takes much longer.
+
 ## Install
 
 ```bash
@@ -176,6 +223,26 @@ In that same folder (`files/`):
 | `Load/Textures/GZLE01/` | an HD texture pack (Mods > Install Texture Pack) |
 | `launch.env` | optional launch settings, one `NAME=value` a line (`install.py --env NAME=value`) |
 | `logs/session-*.log` | the newest eight sessions (also in logcat, tag `BlueWake`) |
+
+## First run, and the log a crash leaves
+
+With no `main.dol` or rels yet, the app opens its first-run screen instead of SDL (`FirstRunActivity`): the player
+picks their own `GZLE01.iso`, it is copied into `files/game`, and `main.dol` and `rels/` are extracted from it on the
+device. That runs before the game and its menu exist, so the session log starts with the first-run screen:
+`logs/session-*.log` then holds the disc import and the game after it in one file, with the copy's size and the free
+space logged as it goes.
+
+The copy is checked before and after it runs. Before, the space left in `files/` must cover the size the provider
+reports for the picked file plus 32 MB for the extraction, and the screen says both sizes when it does not. After,
+the copy must be that same size: a provider that ends the stream early — a cloud-backed file, a cancelled download —
+leaves a short image that passes the disc's header check and then dies when the game reads past its end. The image
+is written beside the real name as `GZLE01.iso.part` and renamed once it is whole, so a copy that a kill or a full
+filesystem interrupts leaves nothing for the game to read. When a provider cannot report a size, the log says so and
+the copy is only checked against the free space the filesystem reports.
+
+A session that ends properly deletes `logs/session-in-progress`; one that does not leaves it there naming its log,
+and the next first-run screen offers **Share Its Log** (through `LogProvider`, as Help & Feedback > Share Session Log
+does). A crash before the menu is reportable that way instead of existing only in logcat and the tombstone.
 
 **Uninstalling the app deletes this folder, saves included.** Back up the card first:
 `python scripts/android/install.py --pull-saves backup/`. Installing a new build over the old one keeps it.
@@ -207,6 +274,12 @@ same touch controls, the same settings under the same names.
 - The picture keeps the game's shape and renders at three times the GameCube's 480 lines by default; the mouse
   camera is off (touches would reach it as clicks).
 
+The picture is presented without waiting on the display. A phone's compositor holds the buffer the way
+Wayland's does, and a FIFO present waits on the game thread: a frame that misses the vsync it aimed for
+(33.3 ms at 60 Hz) waits for the next but one — 50 ms, 20 fps — so the display falls by a flat 10 on top of the speed the game has already lost.
+Mailbox returns at once and the compositor still times the display. `BLUEWAKE_VSYNC=1` in `launch.env`
+restores the blocking present.
+
 ## Measure
 
 ```bash
@@ -221,6 +294,20 @@ heats and throttles. `--cool` waits for the phone to cool to under 34 °C at ful
 build first; `--headless` measures without drawing or pacing; `--env` adds launch settings (a test warp, the
 player's display settings). `--probe` also logs the player's position, to check the spot; since #297 it keeps
 the full overlap watch on from a card save, so measure speed without it. The card is only read.
+
+The same numbers are on the phone: **⋯ → Display → Performance Panel → Full** draws a bar across the top of
+the picture, in the shape of the Steam Deck's overlay — the frame rate with a graph of the frame times beside it,
+then the game's share of the processor and the mean clock of its cores, the memory in use against the whole (and
+the game's own resident memory), and the battery, with a thin bar under each number that is a share of something.
+It is the desktop's F9 panel (`runtime/host/src/perf_monitor.c`) drawn in the Android shell's own idiom, refreshed
+twice a second, and it is remembered with the other display settings. The columns are measured from the widest
+number each can print and the least useful are dropped when the picture is narrow — the game's own memory and the
+clock go before the rate, the battery and the graph do — so the bar never changes shape as the numbers do. An
+Android app is not given everything a desktop is: `/proc/stat` is denied to it, so the machine-wide processor share
+is not shown, only the game's own; a phone publishes no graphics card counters or temperatures to apps, so the
+graphics card's part is left out rather than drawn as permanent dashes; and its thermal zones are denied too, so
+the platform's thermal word stands in the clock's place once the phone is no longer nominal. The one-time
+`[perf] panel (android)` line in the log says which of them the phone would give.
 
 ## Files
 

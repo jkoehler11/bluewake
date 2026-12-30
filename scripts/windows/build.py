@@ -181,6 +181,21 @@ def set4_native_sources():
     return names
 
 
+def replace_folder(new, current):
+    """os.replace for a folder that was just written. Windows refuses to rename a folder
+    while a file inside it is open, and antivirus (Microsoft Defender) opens new files to
+    scan them: on a fast PC the rename straight after DolRecomp writes its 1,582 files
+    stopped a first build with "Access is denied" (padmint#255). Wait and try again for
+    about 15 seconds before giving up."""
+    for wait in (0.2, 0.5, 1, 2, 4, 8, None):
+        try:
+            return os.replace(new, current)
+        except PermissionError:
+            if os.name != "nt" or wait is None:
+                raise
+            time.sleep(wait)
+
+
 def sync_tree(new, current):
     """Make `current` the same tree as `new`, replacing only files that differ,
     so the unchanged ones keep their timestamps and Ninja does not recompile
@@ -654,14 +669,15 @@ int main(void) {
 
     # --- 5 translate -------------------------------------------------------
     def translate(self, dol, out, rels=None, name="translate", sites=()):
-        """DolRecomp over main.dol (and the RELs); `sites` is --option-sites FILE
-        for Better Wind Waker's options (scripts/mods/build_mods.sh)."""
+        """DolRecomp over main.dol (None: the RELs only) and the RELs; `sites` is
+        --option-sites FILE for the game options (scripts/mods/build_mods.sh)."""
         pending = out.with_name(out.name + ".new")
         shutil.rmtree(pending, ignore_errors=True)
         pending.mkdir(parents=True)
-        self.run(f"{name}-dol", [self.dolrecomp, "--gamecube", "--backend", "c", "--cpu", "gekko",
-                                 "--partition-instructions", "4096", *sites, dol, pending / "dol",
-                                 "-j", self.args.jobs])
+        if dol is not None:
+            self.run(f"{name}-dol", [self.dolrecomp, "--gamecube", "--backend", "c", "--cpu", "gekko",
+                                     "--partition-instructions", "4096", *sites, dol, pending / "dol",
+                                     "-j", self.args.jobs])
         if rels is not None:
             # With option sites, name the RELs' folder with "/" and a trailing
             # "/": DolRecomp matches a REL's sites (d_a_ship.rel+0x...) to the
@@ -673,7 +689,7 @@ int main(void) {
                                       "--rel-base", "0xC0400000", *sites, rels_arg, pending / "rels",
                                       "-j", self.args.jobs])
         shutil.rmtree(out, ignore_errors=True)
-        os.replace(pending, out)
+        replace_folder(pending, out)
 
     def composite(self, dol_dir, rels_dir, rels_bin, main_dol, out, name):
         shutil.rmtree(out, ignore_errors=True)
@@ -707,7 +723,8 @@ int main(void) {
                        + ("lean_deadlines\n" if getattr(self.args, "lean_deadlines", False) else "")
                        + ("behaviour_timing\n" if getattr(self.args, "behaviour_timing", False) else "")).encode())
         for f in (sorted((ROOT / "scripts/mods").glob("*")) + sorted((ROOT / "mods/widescreen").glob("*.gecko"))
-                  + [ROOT / "mods/betterww/options.txt", ROOT / "scripts/windows/fast_blocks.py",
+                  + [ROOT / "mods/betterww/options.txt", ROOT / "mods/moduleart/options.txt",
+                     ROOT / "scripts/windows/fast_blocks.py",
                      ROOT / "scripts/windows/return_ranges.py",
                      ROOT / "scripts/windows/global_guest_cpu.py", ROOT / "scripts/windows/chunk_headers.py",
                      ROOT / "cmake/composite/inline_fp.h", ROOT / "cmake/composite/gather_pipe.h",
@@ -739,6 +756,9 @@ int main(void) {
             inputs.update((ROOT / "scripts/windows/behaviour_timing.py").read_bytes())
         if getattr(self.args, "cache_ops", False):
             inputs.update((ROOT / "scripts/windows/cache_ops.py").read_bytes())
+        if getattr(self.args, "fp_checks", False):
+            inputs.update(b"fp_checks\n")
+            inputs.update((ROOT / "scripts/windows/fp_checks.py").read_bytes())
         if getattr(self.args, "native_entries", False):
             for name in seventh_native_sources():
                 inputs.update((ROOT / "cmake/composite" / name).read_bytes())
@@ -791,18 +811,23 @@ int main(void) {
 
     # --- 7 mods --------------------------------------------------------------
     def build_mods(self):
-        """Widescreen 16:9, 16:10 and 21:9, Better Wind Waker's options, and each
-        widescreen with them, as variants compiled into the same module: the
-        steps of scripts/mods/build_mods.sh (docs/MODS.md)."""
+        """Widescreen 16:9, 16:10 and 21:9, Better Wind Waker's options, each
+        widescreen with them, and the art fixes, as variants compiled into the
+        same module: the steps of scripts/mods/build_mods.sh (docs/MODS.md)."""
         o, m = self.out, self.out / "mods"
         m.mkdir(parents=True, exist_ok=True)
         options = ROOT / "mods/betterww/options.txt"
-        # The site list DolRecomp reads, with LF line ends (Python's stdout
-        # writes CRLF on Windows).
-        listed = subprocess.run([sys.executable, "-X", "utf8", ROOT / "scripts/mods/game_options.py", "sites", options],
-                                capture_output=True, check=True).stdout
-        (m / "option-sites.txt").write_bytes(listed.replace(b"\r\n", b"\n"))
-        sites = ("--option-sites", m / "option-sites.txt")
+        art_options = ROOT / "mods/moduleart/options.txt"
+
+        def site_list(spec, path):
+            # The site list DolRecomp reads, with LF line ends (Python's stdout
+            # writes CRLF on Windows).
+            listed = subprocess.run([sys.executable, "-X", "utf8", ROOT / "scripts/mods/game_options.py", "sites",
+                                     spec], capture_output=True, check=True).stdout
+            path.write_bytes(listed.replace(b"\r\n", b"\n"))
+            return ("--option-sites", path)
+        sites = site_list(options, m / "option-sites.txt")
+        art_sites = site_list(art_options, m / "option-sites-art.txt")
 
         def widescreen(name, gecko):
             print(name)
@@ -835,6 +860,17 @@ int main(void) {
                            o / "game/rels", m / widescreen / "main.dol", m / combo / "composite-src",
                            f"mods-{combo}-composite")
 
+        def moduleart():
+            # The art fixes (mods/moduleart/options.txt): the modules translated
+            # with their hooks, beside the base game's executable.
+            print("Art fixes")
+            (m / "moduleart").mkdir(exist_ok=True)
+            self.translate(None, m / "moduleart/translated", o / "game/rels", name="mods-moduleart-translate",
+                           sites=art_sites)
+            self.composite(o / "translated/dol/generated", m / "moduleart/translated/rels/generated/rels",
+                           o / "game/rels", o / "game/main.dol", m / "moduleart/composite-src",
+                           "mods-moduleart-composite")
+
         base = m / "composite-src.base"
 
         def base_tree():
@@ -845,9 +881,12 @@ int main(void) {
         # widescreen's main.dol and Better Wind Waker's RELs: two rounds at once.
         self.together(lambda: widescreen("widescreen", "GZLE01.gecko"),
                       lambda: widescreen("widescreen1610", "GZLE01-16x10.gecko"),
-                      lambda: widescreen("widescreen219", "GZLE01-21x9.gecko"), betterww, base_tree)
+                      lambda: widescreen("widescreen219", "GZLE01-21x9.gecko"),
+                      lambda: widescreen("widescreen6427", "GZLE01-64x27.gecko"),
+                      lambda: widescreen("widescreen4318", "GZLE01-43x18.gecko"), betterww, moduleart, base_tree)
         self.together(lambda: combo("combo", "widescreen"), lambda: combo("combo1610", "widescreen1610"),
-                      lambda: combo("combo219", "widescreen219"))
+                      lambda: combo("combo219", "widescreen219"), lambda: combo("combo6427", "widescreen6427"),
+                      lambda: combo("combo4318", "widescreen4318"))
 
         print("variants into the composite source")
         # The --mod and --combo specs are colon-separated, and a Windows path
@@ -866,8 +905,15 @@ int main(void) {
             "--combo", "widescreen+betterww:mods/combo/composite-src",
             "--combo", "widescreen1610+betterww:mods/combo1610/composite-src",
             "--combo", "widescreen219+betterww:mods/combo219/composite-src",
-            "--exclusive", "widescreen,widescreen1610,widescreen219",
-            "--options", options, "--rels-bin-dir", o / "game/rels"], cwd=o)
+            "--mod", "widescreen6427:mods/widescreen6427/composite-src:mods/widescreen6427/main.dol:"
+                     "mods/widescreen6427/runtime.json",
+            "--combo", "widescreen6427+betterww:mods/combo6427/composite-src",
+            "--mod", "widescreen4318:mods/widescreen4318/composite-src:mods/widescreen4318/main.dol:"
+                     "mods/widescreen4318/runtime.json",
+            "--combo", "widescreen4318+betterww:mods/combo4318/composite-src",
+            "--mod", "moduleart:mods/moduleart/composite-src:game/main.dol",
+            "--exclusive", "widescreen,widescreen1610,widescreen219,widescreen6427,widescreen4318",
+            "--options", options, "--options", art_options, "--rels-bin-dir", o / "game/rels"], cwd=o)
         dst = o / "composite-src"
         if (base / "generated.h").read_bytes() != (dst / "generated.h").read_bytes():
             die(f"{dst} was generated from other inputs; rebuild it first")
@@ -926,6 +972,10 @@ int main(void) {
         # can prove: lean_memory.py needs the prepaid copies' deadline test, and
         # native_entries.py hooks a native only where the translation hashes to the
         # one its comparison test was run on (it reports the rest as not hooked).
+        # One FP-available test per stretch of a prepaid copy (fp_checks.py, #553;
+        # on by default): before lean-memory, which can then make the FP accesses lean.
+        if getattr(self.args, "fp_checks", False):
+            self.run("fp-checks", [sys.executable, ROOT / "scripts/windows/fp_checks.py", o / "composite-src"])
         if self.args.lean_memory:
             self.run("lean-memory", [sys.executable, ROOT / "scripts/windows/lean_memory.py",
                                       o / "composite-src"])
@@ -973,6 +1023,7 @@ int main(void) {
                    "lean_deadlines": getattr(self.args, "lean_deadlines", False),
                    "behaviour_timing": getattr(self.args, "behaviour_timing", False),
                    "lean_blocks": getattr(self.args, "lean_blocks", False),
+                   "fp_checks": getattr(self.args, "fp_checks", False),
                    "native_entries": self.args.native_entries,
                    "cache_ops": getattr(self.args, "cache_ops", False),
                    "native_gx": getattr(self.args, "native_gx", False),
@@ -1180,6 +1231,8 @@ int main(void) {
                                **({"lean_deadlines": True} if getattr(self.args, "lean_deadlines", False) else {}),
                                **({"behaviour_timing": True} if getattr(self.args, "behaviour_timing", False) else {}),
                                **({"cache_ops": True} if getattr(self.args, "cache_ops", False) else {}),
+                               **({"fp_checks": True} if getattr(self.args, "fp_checks", False) else {}),
+                               **({"direct_gate": True} if getattr(self.args, "direct_gate", False) else {}),
                                **({"native_gx": True} if getattr(self.args, "native_gx", False) else {}),
                                **({"native_set4": True} if getattr(self.args, "native_set4", False) else {}),
                                "runtime": self.git("-C", str(self.recompcore), "rev-parse", "HEAD"),
@@ -1224,7 +1277,10 @@ int main(void) {
 
         exe = self.build_app()
         start = time.monotonic()
-        module = self.compile_composite(work / "composite", "0", ["-fprofile-instr-generate"],
+        # The extra widescreen variants can push the instrumented -O0 DLL past
+        # the Windows loader's 2 GiB PE32+ image limit. Keep the profile counters
+        # and use -O1 for this training DLL.
+        module = self.compile_composite(work / "composite", "1", ["-fprofile-instr-generate"],
                                         ["-fprofile-instr-generate"], "training-composite")
         print(f"instrumented game module built ({int(time.monotonic() - start) // 60} min)")
         attempt = Path(tempfile.mkdtemp(prefix="attempt-", dir=work))
@@ -1310,6 +1366,8 @@ int main(void) {
                              ("native_skin", "BLUEWAKE_NATIVE_SKIN"),
                              ("native_game_math", "BLUEWAKE_NATIVE_GAME_MATH")):
             env[name] = "1" if getattr(self.args, option) else "0"
+        # Training plays the path it measures: the gate open only with --direct-gate (#552).
+        env["BLUEWAKE_DIRECT_GATE"] = "1" if getattr(self.args, "direct_gate", False) else "0"
         if warps:
             env["BLUEWAKE_TEST_WARP"] = ",".join(warps)
         if headless:
@@ -1456,8 +1514,10 @@ int main(void) {
             "inline_fp": self.args.inline_fp,
             "gather_pipe": self.args.gather_pipe,
             "gather_alias_cache": self.args.gather_alias_cache,
+            "direct_gate_training": getattr(self.args, "direct_gate", False),
             "direct_calls": self.args.direct_calls,
             "inline_gpr": self.args.inline_gpr,
+            "fp_checks": getattr(self.args, "fp_checks", False),
             "native_j3d": self.args.native_j3d,
             "native_vec": self.args.native_vec,
             "native_math": self.args.native_math,
@@ -1610,7 +1670,7 @@ WINDOWS_DEFAULT_OPTIMIZATIONS = ("fixed_cpu", "fixed_mem1", "inline_fp", "gather
                                  "inline_gpr",
                                  "prepared_blocks", "direct_calls", "native_j3d", "native_vec", "native_math",
                                  "native_skin", "native_game_math", "lean_blocks", "lean_memory", "lean_deadlines",
-                                 "behaviour_timing")
+                                 "behaviour_timing", "fp_checks")
 
 
 def main():
@@ -1699,6 +1759,17 @@ def main():
                              "a smaller module and a quicker build (on by default; needs --prepared-blocks)")
     parser.add_argument("--no-behaviour-timing", action="store_true",
                         help="check the turn's budget after every block, as before behaviour timing: about 9%% slower")
+    parser.add_argument("--fp-checks", action="store_true",
+                        help="one FP-available test per stretch of a prepaid copy, so lean memory can "
+                             "make FP loads and stores lean (fp_checks.py; on by default, #553)")
+    parser.add_argument("--no-fp-checks", action="store_true",
+                        help="keep every FP-available test in the prepaid copies, as before #553")
+    parser.add_argument("--direct-gate", action="store_true",
+                        help="train with the direct-call gate open (BLUEWAKE_DIRECT_GATE=1, #552); the default "
+                             "whenever direct calls are on, kept for older scripts")
+    parser.add_argument("--no-direct-gate", action="store_true",
+                        help="train with the direct-call gate closed, as before 0.11.0; the module is the same "
+                             "either way, only its optimization profile differs")
     parser.add_argument("--native-entries", action="store_true",
                         help="Wind Waker Recomp's certified native entries, the second, third and seventh sets "
                              "(off by default; needs --direct-calls, --gather-pipe and --native-vec)")
@@ -1745,6 +1816,14 @@ def main():
         args.lean_deadlines = False
     if args.no_behaviour_timing:
         args.behaviour_timing = False
+    if args.no_fp_checks:
+        args.fp_checks = False
+    # The game opens the direct-call gate by default on Windows and Linux (#552),
+    # so training opens it too; --no-direct-gate trains with it closed.
+    if args.no_direct_gate:
+        args.direct_gate = False
+    elif args.direct_calls:
+        args.direct_gate = True
     if args.host_only and (args.retrain or args.no_train or args.no_pgo):
         parser.error("--host-only keeps the last build's profile; it cannot be combined with --retrain or --no-train")
     if args.inline_gpr and not args.direct_calls:
@@ -1761,6 +1840,8 @@ def main():
         parser.error("--lean-memory requires --gather-pipe (its accesses call gather_pipe.h's helpers)")
     if getattr(args, "behaviour_timing", False) and not args.prepared_blocks:
         parser.error("--behaviour-timing requires --prepared-blocks")
+    if args.fp_checks and not args.prepared_blocks:
+        parser.error("--fp-checks requires --prepared-blocks")
     if args.lean_deadlines and not args.lean_memory:
         parser.error("--lean-deadlines requires --lean-memory")
     if args.native_entries and not (args.direct_calls and args.gather_pipe and args.native_vec):

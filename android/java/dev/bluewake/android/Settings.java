@@ -30,6 +30,7 @@ final class Settings {
     static final String HIDE_ON_CONTROLLER = "BlueWake.HideOnController";
     static final String SHOW_TOUCH = "BlueWake.ShowTouchControls";
     static final String SHOW_FPS = "BlueWake.ShowFPS";
+    static final String PERF_PANEL = "BlueWake.PerfPanel";       // 0 off, 2 full (perf_monitor.h)
     static final String MOVEMENT_EXTRAS = "BlueWake.MovementExtras";
     static final String FAST_TRANSITIONS = "BlueWake.FastTransitions";
     static final String QUICK_DOORS = "BlueWake.QuickDoors";
@@ -43,9 +44,11 @@ final class Settings {
     static final String MOD_WIDESCREEN = "BlueWake.Mod.Widescreen";
     static final String MOD_WIDESCREEN_1610 = "BlueWake.Mod.Widescreen1610";
     static final String MOD_HD_TEXTURES = "BlueWake.Mod.HDTextures";
+    static final String TEXTURE_PACK_FOLDER = "BlueWake.TexturePackFolder";
     static final String MOD_BETTERWW = "BlueWake.Mod.BetterWW";
     static final String HD_LOOK = "BlueWake.HDLook";           // applies at launch (runtime/host/src/hd_look.h)
     static final String DPAD_MENUS = "BlueWake.DpadMenus";     // applies at once (runtime/host/src/dpad_menus.h)
+    static final String GX_BATCH = "BlueWake.GxBatch";         // applies at launch (runtime/host/src/gather_pipe_bridge.h)
     static final String OPTION_PREFIX = "BlueWake.Option.";
     private static final String MIGRATED = "BlueWake.Android.MigratedSettingsIni";
 
@@ -157,7 +160,32 @@ final class Settings {
 
     // ------------------------------------------------------------ at launch
 
-    File texturePackDirectory() { return new File(dataDir, "Load/Textures/GZLE01"); }
+    File installedTexturePackDirectory() { return new File(dataDir, "Load/Textures/GZLE01"); }
+
+    File texturePackDirectory() {
+        String relative = prefs.getString(TEXTURE_PACK_FOLDER, "Load/Textures/GZLE01");
+        File folder = new File(dataDir, relative);
+        return validTexturePack(folder) ? folder : installedTexturePackDirectory();
+    }
+
+    private boolean validTexturePack(File folder) {
+        try {
+            String root = new File(dataDir, "Load/Textures").getCanonicalPath() + File.separator;
+            return folder.getCanonicalPath().startsWith(root);
+        } catch (IOException ex) {
+            return false;
+        }
+    }
+
+    boolean selectTexturePack(File folder) {
+        if (!folder.isDirectory() || !validTexturePack(folder)) return false;
+        try {
+            String relative = folder.getCanonicalPath().substring(dataDir.getCanonicalPath().length() + 1);
+            return prefs.edit().putString(TEXTURE_PACK_FOLDER, relative).commit();
+        } catch (IOException ex) {
+            return false;
+        }
+    }
 
     /**
      * The launch-time settings as environment variables (apple/ios/src/ios_entry.m's), set before the game
@@ -189,6 +217,9 @@ final class Settings {
         // The Wind Waker HD look (runtime/host/src/hd_look.h), as ios_entry.m sets it.
         if (bool(HD_LOOK, false)) env.put("BLUEWAKE_HD_LOOK", "1");
         if (has(DPAD_MENUS)) env.put("BLUEWAKE_DPAD_MENUS", bool(DPAD_MENUS, false) ? "1" : "0");
+        // The game's graphics commands to the renderer in runs rather than one at a time: on by
+        // default, as on every platform, pending its measurement on Android (#531).
+        env.put("BLUEWAKE_GATHER_PIPE_BATCH", bool(GX_BATCH, true) ? "1" : "0");
         if (bool(MOD_BETTERWW, false)) {
             // android_entry.c keeps it only if the game module was built with
             // Better Wind Waker's options (bluewake_composite_option_count).

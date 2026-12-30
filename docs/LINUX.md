@@ -5,6 +5,8 @@ from your own disc and play it on Linux. This is the same game as the Windows
 build: a native host, the translated game module, and the DSP, packaged as a
 folder you run with `./bluewake`.
 
+For the ready-made download, skip to [Run the AppImage](#run-the-appimage) or [Steam Deck](#steam-deck).
+
 ## Choose a build method
 
 BlueWake offers two ways to produce the same Linux app. Use the **container
@@ -12,8 +14,8 @@ build** for a reproducible or SteamOS-targeted AppImage. Use the **native
 build** when you prefer your installed Linux toolchain and do not need a
 portable ABI baseline.
 
-Container builds use Clang 18 by default, matching Linux CI. Pass
-`--ci-container --clang22` to override that default with Clang 22; native builds
+Container builds use Clang 22 by default, matching Linux CI. Pass
+`--ci-container --clang18` to build with Clang 18 instead; native builds
 continue to use the supported Clang selected by the host's `PATH`.
 
 | | Container build (recommended) | Native build |
@@ -39,17 +41,19 @@ To create the personal AppImage as part of the same build, add `--appimage`:
     python scripts/linux/build.py path/to/GZLE01.iso --out build/linux \
       --ci-container --appimage
 
-Clang 18 is the default, matching Linux CI. To evaluate Clang 22 explicitly,
-add `--clang22` and use a separate output directory from an existing Clang 18
-build:
+Clang 22 is the default, matching Linux CI: on the current tree it plays about
+1% faster than Clang 18 on a Steam Deck and a desktop, with identical guest
+checkpoints ([#437](https://github.com/chrissotraidis/bluewake/pull/437)). To
+build with Clang 18, add `--clang18` and use a separate output directory from
+an existing Clang 22 build:
 
-    python scripts/linux/build.py path/to/GZLE01.iso --out build/linux-clang22 \
-      --ci-container --clang22
+    python scripts/linux/build.py path/to/GZLE01.iso --out build/linux-clang18 \
+      --ci-container --clang18
 
 The version-controlled [`scripts/linux/Dockerfile`](../scripts/linux/Dockerfile)
 supplies Clang 18 and 22, CMake, development libraries and AppImage tools.
-Clang 18 remains the default and CI also selects it explicitly; `--clang22` is
-an opt-in for container builds. Ubuntu's libc++ 18 remains the shared C++
+Clang 22 is the default and CI also selects it explicitly; `--clang18` is an
+opt-out for container builds (`--clang22` is still accepted). Ubuntu's libc++ 18 remains the shared C++
 runtime/ABI baseline for either compiler. Docker caches unchanged layers,
 mounts the disc read-only and writes normal outputs to `build/linux`; the disc
 never enters the image or CI. The result is always an x86-64 Linux build. Arm
@@ -104,7 +108,7 @@ final outputs are:
 
 | Output | Created by | Host path | Contents |
 | --- | --- | --- | --- |
-| Playable app folder | Every complete build | `build/linux/BlueWake/` | `bluewake`, the translated module, DSP files and your disc under `game/` |
+| Playable app folder | Every complete build | `build/linux/BlueWake/` | `bluewake`, the translated module, the DSP files and the stage names; the game files are prepared from your disc on the first run |
 | AppImage | A build with `--appimage` | `build/linux/BlueWake-x86_64.AppImage` | Portable Linux app and translated module; the disc itself is excluded |
 | Update metadata | A build with `--appimage` | `build/linux/BlueWake-x86_64.AppImage.zsync` | Delta-update metadata for that AppImage |
 | Build logs | Every build step | `build/linux/logs/` | Compiler, training, packaging and ABI-audit logs |
@@ -117,8 +121,8 @@ every path above.
 
 Useful options:
 
-    --clang22     use Clang 22 for a container build (requires --ci-container;
-                  Clang 18 remains the default)
+    --clang18     use Clang 18 for a container build (requires --ci-container;
+                  Clang 22 is the default)
     --source-only  stop after translating: checks tools, disc and translation
                    in minutes, before the long compile
     --no-mods      skip the widescreen and Better Wind Waker variants
@@ -144,14 +148,40 @@ build it updates.
 
     build/linux/BlueWake/bluewake
 
-On an AppImage's first launch, **BlueWake Setup** opens automatically when no
-usable disc has been remembered. Choose the USA revision-0 disc image and,
+On the first launch of either kind of build, **BlueWake Setup** opens
+automatically when no usable disc has been remembered: no build carries the
+game files, so the window checks your disc and prepares them. Choose the USA
+revision-0 disc image and,
 optionally, a Dolphin-format HD texture-pack folder, then press **Start
 BlueWake**. Display, gameplay, controls and other preferences remain in the
 shared F1/Esc settings menu used on every desktop platform. The setup file and
 folder buttons use SDL's native dialog through an XDG
 portal or Zenity. Dragging an ISO/GCM onto the setup window and entering paths
 directly also work.
+
+**Install folder** is where the game goes: the prepared game files, and with them
+your saved games, the memory card, the caches and the logs. It starts at
+`~/.local/share/BlueWake` (or whatever `BLUEWAKE_DATA_DIR` names) and can be
+browsed to another folder; the line under it says how much room the game files
+need and how much the folder has. Setup creates the folder when it does not
+exist yet, and remembers the choice in `install.txt` beside the settings file, so
+later launches use it without `BLUEWAKE_DATA_DIR`. Moving it later does not move
+the saves already in the old folder: copy them across, or keep using the old one.
+
+**Start** opens the preparation screen, which lists the four stages BlueWake
+runs there: checking the disc image, reading the disc, unpacking the 415 game
+modules, and saving the settings. Each stage shows a tick when it is done and a
+mark while it is running, above a progress bar and the importer's own words for
+the current task, with the free space in the data folder underneath. **Show
+log** lists what happened with a timestamp. When the last stage finishes the
+window shows **Ready** and starts the game from there. A failure stays on the
+stage that failed with the importer's sentence, **Show log**, and **Back** to
+the form. **Cancel** stops the preparation where it is: the importer is asked
+between files, so it stops within a few of them, removes what it had unpacked
+and the folder it was preparing into, and the window goes back to the form with
+your answers still filled in, so nothing half-written is left for a later run.
+Closing the window during the preparation still lets it finish first (a few
+seconds).
 
 A first import measures the files it is about to write (main.dol and the 415
 `.rel` modules, about 10 MB) and checks the data folder has that much room
@@ -173,7 +203,7 @@ game and move to turn the camera, Esc releases it.
 | --- | --- |
 | Settings | F1 or Esc after releasing the mouse |
 | HD look | F2 |
-| Save state / load the latest | F5 / F8 |
+| Save state / load the latest | F5 / F8, or hold Back on a controller and press X / Y |
 | Stage select | F7, once it's on in settings |
 | Frame rate | F9 |
 | Smooth Motion | F10 |
@@ -182,7 +212,7 @@ game and move to turn the camera, Esc releases it.
 A few words at the bottom left say what each key did.
 
 The optional controller zoom is under **Controls** in the settings menu. Enable it,
-then hold the right-stick click and move that stick up or down; tapping the click
+then hold the right-stick click and move that stick up or down, on foot or on the boat; tapping the click
 still enters or leaves first person. Its speed is adjustable beside the option.
 
 The settings menu's **Display** tab has what the Windows one has: a **Fullscreen** button for this session
@@ -191,14 +221,18 @@ picture's shape** (black bars rather than stretching a 4:3 picture; a widened on
 **Pause while the window is in the background** and **Compile shaders before playing**. The settings
 that are new on Linux are off until you turn them on. The widescreen choice is under **Mods**, after HD
 textures. Under **Gameplay**, Jump & Sprint (with a **Sprint speed**) and Fast transitions are one
-switch each, as on the iPad.
+switch each, as on the iPad, and **Sailing › Sail on Z** (off) makes Z raise and lower the sail on the boat.
+**Speed up** is another: on, holding Tab runs the game that many times realtime, and the sound is skipped
+while it is held.
 
 **Config** is the last tab: **Exact sound** (off: Dolphin's high-level Zelda sound, the default and faster;
 on: the sound chip's own program, slower; next launch), the menu's own settings (**Pause the game while the
 menu is open**, **Menu text size** and **Menu contrast**), and where your saves and session logs are, with
 buttons that open
 the folder and the logs. The menu opens at the size and place you left it. The menu's buttons are the same on every
-desktop build: Resume, Save state (F5), Load latest state (F8) and Quit the game.
+desktop build: Resume, Save state (F5), Load latest state (F8), Save state slots... and Quit the game.
+**Save state slots...** lists five slots, each with the time it was saved: **Save** writes the game over that
+slot and **Load** puts it back. Each slot keeps its state until you save over it; F5 and F8 don't change them.
 
 A setting that applies at the next launch shows **Restart now** beside its note: BlueWake saves your
 settings, closes and starts again by itself.
@@ -231,8 +265,9 @@ leaves the `user` folder and `portable.txt` alone.
 ## The app folder
 
 `build/linux/BlueWake/` is a personal build: `gGZLE01_recomp.so` is code
-translated from your disc and `game/` holds your disc image. Never share or
-upload it.
+translated from your disc. Never share or upload it. It holds no part of the
+disc: the first launch's setup asks for your disc image and prepares the game
+files from it into the install folder.
 
 ## The AppImage
 
@@ -242,9 +277,11 @@ for delta-capable update tools). It bundles the host, the translated game
 module, the DSP roms and every shared library the host links except the
 glibc/libstdc++ baseline. Build release artifacts on a suitably conservative
 Linux system: like other AppImages, compatibility is limited by the glibc and
-CPU baseline of the build host. The player's disc is not bundled: on first run
-the launcher asks for it and prepares it into the data dir (a disc and files
-extracted from it are never distributed).
+CPU baseline of the build host. The player's disc is not bundled, and neither
+are the files prepared from one: the first run asks for the disc and prepares
+them into the install folder (a disc and files extracted from it are never
+distributed). A folder build's app folder carries neither either, so both
+kinds of build are clean.
 
 ### Build the AppImage
 
@@ -267,7 +304,7 @@ CI image and avoid installing packaging tools on the host:
       --ci-container --appimage
 
 The shared Dockerfile pins appimagetool, the Type 2 runtime and CMake. It uses
-Clang 18 by default, includes optional Clang 22 tools, and retains Ubuntu's
+Clang 22 by default (#550), keeps Clang 18 for `--clang18`, and retains Ubuntu's
 libc++ 18 with either compiler.
 The completed AppImage is automatically audited for prohibited private files,
 accidental libstdc++ linkage and a maximum `GLIBC_2.39` requirement.
@@ -294,30 +331,35 @@ it under the Linux release exception, after it passes the release asset check:
 
 ### Run the AppImage
 
-The [latest release](https://github.com/chrissotraidis/bluewake/releases/latest) has a ready-made AppImage
-(`BlueWake-v0.10.0-linux-x86_64.AppImage` since 0.10.0); these steps work for it and for one you built.
+Download `BlueWake-v0.14.0-linux-x86_64.AppImage` from the [latest release](https://github.com/chrissotraidis/bluewake/releases/latest).
+Run these commands in the download folder. If you built your own AppImage, substitute its filename.
 
 1. Make the AppImage executable (you only need to do this once):
 
-       chmod +x BlueWake-x86_64.AppImage
+       chmod +x BlueWake-v0.14.0-linux-x86_64.AppImage
 
 2. Double-click or run the AppImage. If BlueWake does not have a usable
    remembered disc, it opens the graphical setup automatically:
 
-       ./BlueWake-x86_64.AppImage
+       ./BlueWake-v0.14.0-linux-x86_64.AppImage
 
 3. In **BlueWake Setup**:
 
    - Select your USA GZLE01 revision-0 `.iso` or `.gcm` with **Browse disc...**,
      by typing its path, or by dragging it onto the window.
+   - **Install folder** is where the game is installed; browse to another folder
+     if the default one is on a small or full filesystem. Setup creates it and
+     remembers it for later launches.
    - To use an HD texture pack, enable it and select the pack's `GZL` or
      `GZLE01` folder with **Browse textures...**.
    - Leave **Add or update application-menu and Desktop shortcuts** enabled if
      you want both launchers. The application-menu entry also gets a
      **Configure BlueWake** action that reopens this window.
-   - Once every enabled selection validates, select **Start BlueWake** to save
-     the choices, install the requested launchers, and start the game. The
-     launchers point to this AppImage, so keep it at the same path afterward.
+   - Once every enabled selection validates, select **Start**. The preparation
+     screen checks the disc and writes its game files the first time, then saves
+     the choices and installs the requested launchers; **Start BlueWake** on the
+     **Ready** screen starts the game. The launchers point to this AppImage, so
+     keep it at the same path afterward.
 
 4. **Start BlueWake later.** Selecting **Start BlueWake** records the original
    disc path in `$XDG_DATA_HOME/BlueWake/disc.txt` (normally
@@ -332,7 +374,7 @@ The [latest release](https://github.com/chrissotraidis/bluewake/releases/latest)
    This works identically when using the application-menu launcher, Desktop
    shortcut, double-clicking the AppImage, or running:
 
-       ./BlueWake-x86_64.AppImage
+       ./BlueWake-v0.14.0-linux-x86_64.AppImage
 
    Installed shortcuts contain the AppImage's absolute path. If you move or
    rename the AppImage, launch it from its new location with `--setup`, leave
@@ -343,20 +385,20 @@ The [latest release](https://github.com/chrissotraidis/bluewake/releases/latest)
 To change the saved setup later, reopen the same window; its disc and texture
 fields are filled with the current remembered values:
 
-    ./BlueWake-x86_64.AppImage --setup
+    ./BlueWake-v0.14.0-linux-x86_64.AppImage --setup
 
 To use the former standalone ISO picker instead:
 
-    ./BlueWake-x86_64.AppImage --iso
+    ./BlueWake-v0.14.0-linux-x86_64.AppImage --iso
 
 You can also bypass setup and supply a disc for only this launch:
 
-    ./BlueWake-x86_64.AppImage --disc "/path/to/Wind Waker.iso"
+    ./BlueWake-v0.14.0-linux-x86_64.AppImage --disc "/path/to/Wind Waker.iso"
 
 If your system cannot mount AppImages with FUSE, open setup in extract-and-run
 mode instead. Launchers installed during this run remember the fallback:
 
-    APPIMAGE_EXTRACT_AND_RUN=1 ./BlueWake-x86_64.AppImage --setup
+    APPIMAGE_EXTRACT_AND_RUN=1 ./BlueWake-v0.14.0-linux-x86_64.AppImage --setup
 
 #### End-user dependencies
 
@@ -378,8 +420,43 @@ those alternatives. FUSE is also optional; use
 
 Run the AppImage setup in Steam Deck's Desktop Mode. It creates application-menu
 and Desktop launchers there; if extract-and-run mode was needed during setup,
-the generated launchers preserve that fallback. This improves Desktop Mode
-installation but does not add BlueWake to Steam's Gaming Mode library.
+the generated launchers preserve that fallback.
+
+It also adds BlueWake to **Steam's own library**, which is what makes it
+launchable from Gaming Mode: the setup window offers *Add BlueWake to the Steam
+library (Gaming Mode)* where Steam's Game Mode exists — a Deck (`SteamDeck=1`),
+SteamOS (`ID=steamos`), or a Game Mode image such as Bazzite — and leaves the
+option out everywhere else. There is no manual *Add a Non-Steam Game* step.
+
+The entry is written to Steam's own non-Steam shortcut list
+(`userdata/<account>/config/shortcuts.vdf`), with the same app id Steam would
+compute, so the tile can be given artwork later. What to know about it:
+
+- **Re-running setup repairs it.** A shortcut is matched by name: running setup
+  again with the same AppImage changes nothing, and running it after the
+  AppImage has moved or been renamed updates that one entry instead of adding a
+  second one. `./BlueWake-x86_64.AppImage --add-to-steam` does the same repair
+  without the rest of setup.
+- **With Steam running** — which on a Deck it always is — the entry is made
+  through SteamOS's own `steamos-add-to-steam`, so Steam adds it live instead of
+  the file being overwritten when it exits. Without that helper the window asks
+  for Steam to be closed first, and nothing is written rather than silently
+  lost.
+- **A Deck with more than one account directory** is not ambiguous: the one
+  whose `shortcuts.vdf` Steam has touched most recently is the account it is
+  signed in to, and that is the library written.
+- **If extract-and-run mode was needed**, the shortcut keeps it: Steam runs
+  `/usr/bin/env APPIMAGE_EXTRACT_AND_RUN=1 <the AppImage>`, the same command the
+  Desktop launcher carries.
+- **Nothing is forced through Proton.** The entry is a native Linux program, and
+  no compatibility tool is configured for it.
+- **`BLUEWAKE_STEAM=0`** turns all of this off: nothing is detected, offered or
+  written.
+
+The writer is covered by `tests/linux_steam_test.c` against synthetic shortcut
+lists — add, re-add (byte-identical), a moved AppImage, other games' entries
+left alone, and the refusal while Steam is running — with no Steam and no Deck
+involved.
 
 ## Releases
 
@@ -406,3 +483,13 @@ and `-mllvm -large-interval-freq-threshold=10` (the two superlinear passes), the
 flags the Windows builder uses, and then applies the certified native accelerators,
 fixed CPU/RAM, direct calls, gather pipe and a locally trained PGO profile — the
 pipeline that reaches 30 FPS (see docs/PERFORMANCE_OPTIMIZATIONS.md).
+
+## Preparing iOS module sources on Linux
+
+When `scripts/builder/padmint.py` invokes `scripts/linux/build.py --module-sources`
+(or `--source-only`), the builder configures `linux/CMakeLists.txt` with
+`-DBLUEWAKE_LINUX_EXTRACTOR_ONLY=ON` so only `bluewake_disc_extract` and `dolrecomp`
+are built, skipping Aurora, Dawn, SDL3, `pkg-config`, `ld.lld`, `llvm-profdata`, and
+x86-64 `-march` checks. This allows iOS module source preparation on both x86-64 and
+ARM64 Linux hosts using only Git, CMake 3.25+, Ninja, Python 3.10+, and a host C/C++
+compiler.

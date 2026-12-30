@@ -1,5 +1,6 @@
 #include "gxruntime/boot.h"
 #include "gxruntime/aurora_backend.h"
+#include "texture_pack_tables.h"
 #include "gxruntime/headless_backend.h"
 #include "feature_dispatch.h"
 #include "stage_select.h"
@@ -28,6 +29,7 @@
 #include "card_runtime.h"
 #include "host_stop.h"
 #include "gx_flush_metrics.h"
+#include "input_latency.h"
 #include "gather_pipe_bridge.h"
 #include "guest_checkpoint.h"
 #include "edge_intercepts.h"
@@ -38,8 +40,10 @@
 #include "fps_watch.h"
 #include "dpad_menus.h"
 #include "jump_button.h"
+#include "module_hugepages.h"
 #include "settings_menu.h"
 #include "sprint.h"
+#include "turbo.h"
 #include "quick_doors.h"
 #include "haptics.h"
 #include "draw_tags.h"
@@ -59,6 +63,8 @@
 #include "save_state.h"
 #include "status_line.h"
 #include "climb.h"
+#include "letterbox.h"
+#include "opening.h"
 #include "gxruntime/hle.h"
 #include <aurora/gfx.h>
 #include "external_memory.h"
@@ -79,10 +85,12 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#include <TargetConditionals.h>
 #endif
 #if defined(_WIN32)
 #include <SDL3/SDL_video.h>
 #endif
+#include <SDL3/SDL_events.h>
 
 #ifndef BLUEWAKE_ENABLE_DEVELOPER_TRACING
 #define BLUEWAKE_ENABLE_DEVELOPER_TRACING 0
@@ -840,6 +848,37 @@ static ModWritesFn g_mod_writes;
 static u32 g_mod_mask;
 // Whether the mod that carries the game options' sites is on (game_options.h).
 static bool g_options_mod;
+// Whether the art fixes are on: the "moduleart" mod, which Config > Fixes'
+// switch (BLUEWAKE_ART_FIXES=1) turns on (mods/moduleart/options.txt).
+static bool g_art_fixes_mod;
+
+// The art fixes' GX-only windows. Four modules linked below 0xC1800000 hand GX
+// pointers to art in their own data, and GX keeps only the address's low bits,
+// so the cut address is game memory (#545). The mod's hooks move such a pointer
+// to a window over the same bytes, one 64 KiB page a module from 0xC1F90000
+// (the address's low 16 bits kept, so a texture keeps its 32-byte alignment),
+// whose cut form is past the retail 24 MiB where host_graphics_guest_resolve
+// looks it up as a module's. The windows are in the host's registry only: the
+// game never sees them and save states don't hold them.
+#define HOST_ART_FIX_WINDOW_BASE 0xC1F90000u
+static const u32 kArtFixModules[] = {41u, 217u, 230u, 303u}; // majuu_flag, goal_flag, mant, obj_buoyflag
+#define HOST_ART_FIX_MODULES (sizeof kArtFixModules / sizeof kArtFixModules[0])
+#define HOST_ART_FIX_WINDOW_END (HOST_ART_FIX_WINDOW_BASE + (u32)HOST_ART_FIX_MODULES * 0x10000u)
+typedef struct HostArtFixRange {
+    u32 start, end, window;
+} HostArtFixRange;
+static HostArtFixRange g_art_fix_ranges[HOST_ART_FIX_MODULES * 8u];
+static u32 g_art_fix_range_count;
+
+// The mod's hook calls this, through game_options.c (bluewake_game_options_enable).
+static u32 host_art_fix_window(u32 address) {
+    for (u32 i = 0; i < g_art_fix_range_count; ++i) {
+        const HostArtFixRange* range = &g_art_fix_ranges[i];
+        if (address >= range->start && address < range->end)
+            return range->window + (address - range->start);
+    }
+    return address;
+}
 
 static void host_mod_write(void* user, u32 address, const u8* bytes, u32 size) {
     // Through the guest accessor, as the REL data images are materialized:
@@ -851,6 +890,314 @@ static void host_mod_write(void* user, u32 address, const u8* bytes, u32 size) {
 static void host_mods_reapply(CPUState* cpu) {
     if (g_mod_mask != 0u && g_mod_writes != NULL)
         g_mod_writes(g_mod_mask, 1u, host_mod_write, cpu);
+}
+
+// The values the mods and the game options write at boot are the game's data
+// (main.dol's and the RELs'), so a save state holds the ones of the run that
+// took it, while the code follows this run: a state taken at 21:9 loaded in a
+// 16:9 run kept 21:9's values beside 16:9's code, and looked wrong. So every
+// value any mod or option can write is kept here at boot with the disc's bytes
+// under it (read before anything is written), and after a load this run's are
+// put back (host_boot_writes_state_loaded).
+typedef struct HostBootWrite {
+    u32 address, size;
+    const u8* value;  // the module's (it stays loaded)
+    u8* disc;
+    bool ours;        // this run writes it
+    bool every_frame; // a Gecko code's: written each retrace
+    bool known;       // `disc` is the game's own value: main.dol's, or one the game set (host_boot_writes_capture)
+    u8 mod;           // the mod's number, or 0xFF for a game option
+} HostBootWrite;
+static HostBootWrite* g_boot_writes;
+static DolLayout g_dol_layout;
+
+// Whether main.dol's text or data sections hold all of [address, address + size).
+static bool host_dol_holds(u32 address, u32 size) {
+    for (u32 i = 0; i < DOL_NUM_TEXT + DOL_NUM_DATA; ++i) {
+        const u32 start = i < DOL_NUM_TEXT ? g_dol_layout.text_address[i] : g_dol_layout.data_address[i - DOL_NUM_TEXT];
+        const u32 length = i < DOL_NUM_TEXT ? g_dol_layout.text_size[i] : g_dol_layout.data_size[i - DOL_NUM_TEXT];
+        if (length != 0u && address >= start && (u64)address + size <= (u64)start + length)
+            return true;
+    }
+    return false;
+}
+static u32 g_boot_write_count, g_boot_write_capacity;
+
+typedef struct HostBootRecord {
+    CPUState* cpu;
+    bool ours;
+    u8 mod;
+} HostBootRecord;
+static bool g_boot_writes_captured;
+
+static void host_boot_write_record(void* user, u32 address, const u8* bytes, u32 size) {
+    const HostBootRecord* record = (const HostBootRecord*)user;
+    if (size == 0u)
+        return;
+    if (g_boot_write_count == g_boot_write_capacity) {
+        const u32 capacity = g_boot_write_capacity != 0u ? g_boot_write_capacity * 2u : 256u;
+        HostBootWrite* grown = (HostBootWrite*)realloc(g_boot_writes, capacity * sizeof *grown);
+        if (grown == NULL)
+            return;
+        g_boot_writes = grown;
+        g_boot_write_capacity = capacity;
+    }
+    u8* disc = (u8*)malloc(size);
+    if (disc == NULL)
+        return;
+    for (u32 i = 0; i < size; ++i)
+        disc[i] = (u8)mem_read8(record->cpu, address + i);
+    g_boot_writes[g_boot_write_count++] =
+        (HostBootWrite){address, size, bytes, disc, record->ours, false, host_dol_holds(address, size), record->mod};
+}
+
+static void host_boot_write_mark_frame(void* user, u32 address, const u8* bytes, u32 size) {
+    (void)user;
+    for (u32 i = 0; i < g_boot_write_count; ++i)
+        if (g_boot_writes[i].value == bytes && g_boot_writes[i].address == address && g_boot_writes[i].size == size)
+            g_boot_writes[i].every_frame = true;
+}
+
+static void host_boot_write_mark_ours(void* user, u32 address, const u8* bytes, u32 size) {
+    (void)user;
+    for (u32 i = 0; i < g_boot_write_count; ++i)
+        if (g_boot_writes[i].value == bytes && g_boot_writes[i].address == address && g_boot_writes[i].size == size)
+            g_boot_writes[i].ours = true;
+}
+
+// Before anything is written: each mod's values, and each game option's (the
+// option's switch on for a moment, so the module lists them; which are this
+// run's is marked once the options are set, host_boot_writes_mark_options).
+static void host_boot_writes_record(void* lib, CPUState* cpu, u32 mod_mask, u32 mods) {
+    for (u32 i = 0; i < mods && i < 32u && g_mod_writes != NULL; ++i) {
+        HostBootRecord record = {cpu, (mod_mask & (1u << i)) != 0u, (u8)i};
+        g_mod_writes(1u << i, 0u, host_boot_write_record, &record);
+        g_mod_writes(1u << i, 1u, host_boot_write_mark_frame, NULL);
+    }
+    typedef volatile unsigned char* (*FlagsFn)(void);
+    typedef u32 (*CountFn)(void);
+    typedef const char* (*OptionFn)(u32, u32*, u32*, const char**);
+    typedef u32 (*WritesFn)(ModWriteFn, void*);
+    FlagsFn flags_of = (FlagsFn)dlsym(lib, "bluewake_composite_option_flags");
+    CountFn count = (CountFn)dlsym(lib, "bluewake_composite_option_count");
+    OptionFn option = (OptionFn)dlsym(lib, "bluewake_composite_option");
+    WritesFn writes = (WritesFn)dlsym(lib, "bluewake_composite_option_writes");
+    volatile unsigned char* flags = flags_of != NULL ? flags_of() : NULL;
+    const u32 options = count != NULL ? count() : 0u;
+    for (u32 i = 0; flags != NULL && option != NULL && writes != NULL && i < options; ++i) {
+        u32 index = 0u;
+        if (option(i, &index, NULL, NULL) == NULL)
+            continue;
+        const unsigned char was = flags[index];
+        HostBootRecord record = {cpu, false, 0xFFu};
+        // One switch at a time, so each value is listed once.
+        unsigned char saved[256];
+        u32 indices[256];
+        u32 others = 0u;
+        for (u32 k = 0; k < options && others < 256u; ++k) {
+            u32 other = 0u;
+            if (k != i && option(k, &other, NULL, NULL) != NULL && other != index && flags[other] != 0u) {
+                indices[others] = other;
+                saved[others++] = flags[other];
+                flags[other] = 0u;
+            }
+        }
+        flags[index] = 1u;
+        writes(host_boot_write_record, &record);
+        flags[index] = was;
+        for (u32 k = 0; k < others; ++k)
+            flags[indices[k]] = saved[k];
+    }
+}
+
+static void host_boot_writes_mark_options(void* lib) {
+    typedef u32 (*WritesFn)(ModWriteFn, void*);
+    WritesFn writes = (WritesFn)dlsym(lib, "bluewake_composite_option_writes");
+    if (writes != NULL)
+        writes(host_boot_write_mark_ours, NULL);
+}
+
+// Whether the game's byte at `address` is one a mod or an option may have put
+// there: the disc's, or a value written there.
+static bool host_boot_byte_known(CPUState* cpu, u32 address) {
+    const u8 now = (u8)mem_read8(cpu, address);
+    for (u32 i = 0; i < g_boot_write_count; ++i) {
+        const HostBootWrite* w = &g_boot_writes[i];
+        if (address >= w->address && address - w->address < w->size &&
+            (now == w->disc[address - w->address] || now == w->value[address - w->address]))
+            return true;
+    }
+    return false;
+}
+
+// Whether a value can be written where it goes after a load: in MEM1, or in a
+// REL's data that is in place (its linked addresses are its own, so no other
+// REL is ever there; a REL not registered now is not written to).
+static bool host_boot_write_target_ok(CPUState* cpu, const HostBootWrite* w) {
+    if (w->address >= 0x80000000u && (u64)w->address + w->size <= 0x80000000ull + cpu->ram_size)
+        return true;
+    u8* storage = NULL;
+    u32 journal = 0u;
+    return ppc_guest_alias_resolve(w->address, w->size, &storage, &journal) && storage != NULL;
+}
+
+// A Gecko code's per-frame values outside main.dol's sections are in the BSS:
+// the HUD's tuning (dMeter_HIO_c, dMeter_map_HIO_c), which the game's
+// constructors set as it starts. At the first retrace, before this run's own
+// per-frame values go in (host_mods_reapply) and before any state is loaded,
+// the game's are there and are kept as the values under them.
+static void host_boot_writes_capture(CPUState* cpu) {
+    g_boot_writes_captured = true;
+    for (u32 i = 0; i < g_boot_write_count; ++i) {
+        HostBootWrite* w = &g_boot_writes[i];
+        if (!w->every_frame || w->known || !host_boot_write_target_ok(cpu, w))
+            continue;
+        for (u32 b = 0; b < w->size; ++b)
+            w->disc[b] = (u8)mem_read8(cpu, w->address + b);
+        w->known = true;
+    }
+}
+
+// Whether `w` touches what a kept mod writes (another mod can write the same
+// bytes there, as the widescreen shapes do).
+static bool host_boot_write_kept(const HostBootWrite* w, u32 kept_mods) {
+    for (u32 k = 0; k < g_boot_write_count; ++k) {
+        const HostBootWrite* o = &g_boot_writes[k];
+        if (o->mod < 32u && (kept_mods & (1u << o->mod)) != 0u && o->address < w->address + w->size &&
+            w->address < o->address + o->size)
+            return true;
+    }
+    return false;
+}
+
+// After a load: the values of mods and options this run does not have go back
+// to the disc's where the state holds them, then this run's go in wherever the
+// state holds the disc's or another setting's value. A value the game has
+// changed itself (neither) is left alone. A Gecko code's per-frame values:
+// this run's are written again each retrace (host_mods_reapply); another
+// mod's go back to the game's own (main.dol's constants, as 4:3's picture
+// shape where 21:9's has 2.33, and the HUD's tuning the game set as it
+// started). The HUD itself the game made from that mod's values (its panes'
+// positions, in the meter's own objects), so a 21:9 state loaded at 4:3 has
+// 4:3's picture but no hearts or magic bar until the next scene change makes
+// the HUD again; the status line says so. A state loaded before the first
+// retrace (BLUEWAKE_LOAD_STATE) comes before the game set the HUD's tuning: a
+// mod whose values this run can't put back, and doesn't write over, is left
+// as the state has it, whole (its picture squeezed, as before). 16:9, 16:10
+// and 21:9 write over each other's per-frame values.
+static void host_boot_writes_state_loaded(CPUState* cpu) {
+    u32 undone = 0u, done = 0u, left = 0u, absent = 0u, kept_mods = 0u, hud_mods = 0u;
+    for (u32 i = 0; i < g_boot_write_count; ++i) {
+        const HostBootWrite* w = &g_boot_writes[i];
+        if (w->ours || !w->every_frame || w->mod >= 32u || !host_boot_write_target_ok(cpu, w))
+            continue;
+        bool holds = true, covered = false;
+        for (u32 b = 0; b < w->size && holds; ++b)
+            holds = (u8)mem_read8(cpu, w->address + b) == w->value[b];
+        for (u32 k = 0; k < g_boot_write_count && holds && !covered; ++k) {
+            const HostBootWrite* o = &g_boot_writes[k];
+            covered = o->ours && o->every_frame && o->address <= w->address &&
+                      (u64)o->address + o->size >= (u64)w->address + w->size;
+        }
+        if (holds && !covered && !w->known)
+            kept_mods |= 1u << w->mod;
+        else if (holds && !covered)
+            hud_mods |= 1u << w->mod;
+    }
+    hud_mods &= ~kept_mods;
+    for (u32 i = 0; i < g_boot_write_count; ++i) {
+        const HostBootWrite* w = &g_boot_writes[i];
+        if (w->every_frame && (w->ours || !w->known))
+            continue;
+        if (!w->ours && kept_mods != 0u && host_boot_write_kept(w, kept_mods))
+            continue;
+        if (!host_boot_write_target_ok(cpu, w)) {
+            absent++;
+            continue;
+        }
+        if (w->ours)
+            continue;
+        bool holds = true, disc = true;
+        for (u32 b = 0; b < w->size && holds; ++b) {
+            const u8 now = (u8)mem_read8(cpu, w->address + b);
+            holds = now == w->value[b];
+            disc = disc && now == w->disc[b];
+        }
+        if (!holds || disc)
+            continue;
+        for (u32 b = 0; b < w->size; ++b)
+            mem_write8(cpu, w->address + b, w->disc[b]);
+        undone++;
+    }
+    for (u32 i = 0; i < g_boot_write_count; ++i) {
+        const HostBootWrite* w = &g_boot_writes[i];
+        if (!w->ours || w->every_frame || !host_boot_write_target_ok(cpu, w))
+            continue;
+        bool same = true, known = true;
+        for (u32 b = 0; b < w->size; ++b) {
+            same = same && (u8)mem_read8(cpu, w->address + b) == w->value[b];
+            known = known && host_boot_byte_known(cpu, w->address + b);
+        }
+        if (same)
+            continue;
+        if (!known) {
+            left++;
+            continue;
+        }
+        for (u32 b = 0; b < w->size; ++b)
+            mem_write8(cpu, w->address + b, w->value[b]);
+        done++;
+    }
+    if (undone != 0u || done != 0u || left != 0u || absent != 0u)
+        fprintf(stderr,
+                "[mods] the state's mod and option values: %u put back to this run's, %u of other settings "
+                "back to the disc's, %u left (changed by the game), %u skipped (their module not in place)\n",
+                done, undone, left, absent);
+    if (kept_mods != 0u) {
+        fprintf(stderr, "[mods] the state's mods 0x%X keep their values: loaded before the game set its HUD "
+                        "(load it again with F8 once the game is going)\n", kept_mods);
+        bluewake_status_post("State keeps its widescreen shape; load again with F8");
+    } else if (hud_mods != 0u) {
+        fprintf(stderr, "[mods] the state's mods 0x%X made its HUD: parts of it return at the next scene change\n",
+                hud_mods);
+        bluewake_status_post("Other widescreen state: HUD returns at next scene change");
+    }
+}
+
+// The art fixes' windows, once the modules' own aliases are registered: each
+// data and BSS section of the four modules gets a second entry in the host's
+// registry over its storage, in its module's window page.
+static void host_art_fix_windows(void) {
+    if (!g_art_fixes_mod || g_rel_data == NULL)
+        return;
+    u32 added = 0u;
+    for (u32 k = 0; k < HOST_ART_FIX_MODULES; ++k) {
+        const u32 window_page = HOST_ART_FIX_WINDOW_BASE + k * 0x10000u;
+        for (u32 i = 0; i < g_rel_data_count; ++i) {
+            const BlueWakeRelData* image = &g_rel_data[i];
+            if (image->module_id != kArtFixModules[k] || image->size == 0u || image->linked_start == 0u)
+                continue;
+            u8* storage = NULL;
+            const u32 offset = image->linked_start & 0xFFFFu;
+            bool ok = offset + image->size <= 0x10000u &&
+                      g_art_fix_range_count < sizeof g_art_fix_ranges / sizeof g_art_fix_ranges[0];
+            pthread_mutex_lock(&g_guest_alias_lock);
+            ok = ok && ppc_guest_alias_get_storage(image->linked_start, image->size, &storage) &&
+                 storage != NULL && ppc_guest_alias_add_shared(window_page + offset, image->size, storage);
+            g_guest_alias_changes++;
+            pthread_mutex_unlock(&g_guest_alias_lock);
+            if (!ok) {
+                fprintf(stderr, "[art-fixes] module %u section %u (0x%08X, %u bytes) has no window\n",
+                        image->module_id, image->section_index, image->linked_start, image->size);
+                continue;
+            }
+            g_art_fix_ranges[g_art_fix_range_count++] =
+                (HostArtFixRange){image->linked_start, image->linked_start + image->size, window_page + offset};
+            added++;
+        }
+    }
+    fprintf(stderr, "[art-fixes] on: %u sections of %u modules read by GX through 0x%08X-0x%08X\n", added,
+            (unsigned)HOST_ART_FIX_MODULES, HOST_ART_FIX_WINDOW_BASE, HOST_ART_FIX_WINDOW_END);
 }
 
 static void host_mods_enable(void* lib, CPUState* cpu) {
@@ -875,15 +1222,25 @@ static void host_mods_enable(void* lib, CPUState* cpu) {
                 on = true;
             p = end ? end + 1 : NULL;
         }
+        // The art fixes are a switch of their own (Config > Fixes), not a
+        // name in BLUEWAKE_MODS.
+        if (!on && mod != NULL && strcmp(mod, "moduleart") == 0) {
+            const char* art = getenv("BLUEWAKE_ART_FIXES");
+            on = art != NULL && strcmp(art, "1") == 0;
+        }
         if (on)
             g_mod_mask |= 1u << i;
         if (on && strcmp(mod, "betterww") == 0)
             g_options_mod = true;
+        if (on && strcmp(mod, "moduleart") == 0)
+            g_art_fixes_mod = true;
     }
     // The widescreen mods patch the same code for different shapes; the
-    // composite has no variant for two of them. If asked for more than one,
-    // the first of these is kept: 21:9, then 16:10, then 16:9.
-    static const char* const kWidescreens[] = {"widescreen219", "widescreen1610", "widescreen"};
+    // composite has no variant for more than one of them. If asked for more
+    // than one, the first of these is kept: the widest first, so 43:18, then
+    // 64:27, 21:9, 16:10 and 16:9.
+    static const char* const kWidescreens[] = {"widescreen4318", "widescreen6427", "widescreen219",
+                                               "widescreen1610", "widescreen"};
     const char* kept = NULL;
     for (size_t w = 0; w < sizeof kWidescreens / sizeof kWidescreens[0]; ++w) {
         for (u32 i = 0; i < available && name != NULL; ++i) {
@@ -904,6 +1261,7 @@ static void host_mods_enable(void* lib, CPUState* cpu) {
         snprintf(list + strlen(list), sizeof list - strlen(list), "%s%s%s",
                  i ? "," : "", mod ? mod : "?", on ? "+" : "");
     }
+    host_boot_writes_record(lib, cpu, g_mod_mask, available);
     const u32 chunks = (g_mod_mask && apply) ? apply(g_mod_mask) : 0u;
     const u32 writes = (g_mod_mask && g_mod_writes)
                            ? g_mod_writes(g_mod_mask, 0u, host_mod_write, cpu)
@@ -914,6 +1272,7 @@ static void host_mods_enable(void* lib, CPUState* cpu) {
 
 static void host_wall_pace(u64 retrace) {
     static u64 base_ns, base_retrace, last_retrace;
+    static u32 last_percent;
     struct timespec now_ts;
     clock_gettime(CLOCK_MONOTONIC, &now_ts);
     const u64 now = (u64)now_ts.tv_sec * 1000000000ull + (u64)now_ts.tv_nsec;
@@ -921,13 +1280,20 @@ static void host_wall_pace(u64 retrace) {
     // change's black, fast-forwarded): they are not waited for afterwards.
     const bool resumed = retrace != last_retrace + 1u;
     last_retrace = retrace;
-    if (base_ns == 0u || resumed) {
+    // Speeding up (turbo.c) puts the retraces that much closer together, and a
+    // change of pace restarts the schedule too: the first retrace at the new
+    // speed was not due at the old one's time.
+    const u32 percent = bluewake_turbo_percent();
+    const bool repaced = percent != last_percent;
+    last_percent = percent;
+    if (base_ns == 0u || resumed || repaced) {
         base_ns = now;
         base_retrace = retrace;
         return;
     }
-    // 1001/60000 s per retrace, in nanoseconds.
-    const u64 target = base_ns + (retrace - base_retrace) * 1001000000000ull / 60000ull;
+    // 1001/60000 s per retrace, in nanoseconds, divided by the speed-up.
+    const u64 target =
+        base_ns + (retrace - base_retrace) * 1001000000000ull * 100ull / (60000ull * percent);
     if (now > target + 100000000ull || target > now + 100000000ull) {
         base_ns = now;
         base_retrace = retrace;
@@ -1331,7 +1697,14 @@ static unsigned g_guest_clock_reports;
 static unsigned g_decrementer_context_reports;
 static unsigned g_interrupt_delivery_reports;
 BLUEWAKE_TRACE_STORAGE(g_guest_clock_trace);
-static bool g_guest_decrementer_pending;
+// The direct-call gate (cmake/composite/direct_skip.h, #503 M5). The decrementer
+// and interrupt-source flags live in its word, so every write to either also
+// updates what the module reads inline before a direct call; closed and
+// pi_pending are set by host_skip_fast_refresh and host_direct_gate_pi. Closed
+// until the inline answer is on.
+static BwHostGate g_direct_gate = {.bits = {.sources_dirty = true, .closed = 1u}};
+static bool g_direct_gate_on;
+#define g_guest_decrementer_pending (g_direct_gate.bits.decrementer_pending)
 // Opt-in census for W1 (docs/archive/status/REORGANIZATION_2026-09-17.md). The external
 // interrupt is delivered only when bluewake_scheduler_interrupt_safe() says the
 // pc is an architectural interrupt boundary; the decrementer has no such test.
@@ -1459,8 +1832,9 @@ static void deliver_decrementer_exception(CPUState* cpu);
 static u32 host_canonical_linked_pc(u32 pc);
 // Interrupt-source recomputation gate; see the block comment at its definition.
 // Declared here because the chassis edge service, which runs once per block
-// boundary, tests it to skip a call that would return immediately.
-static bool g_interrupt_sources_dirty = true;
+// boundary, tests it to skip a call that would return immediately. Its storage
+// is the direct-call gate's first byte (initially true).
+#define g_interrupt_sources_dirty (g_direct_gate.bits.sources_dirty)
 
 static u64 host_cycle_min_source(u64 current, u64 candidate, int tag,
                                  int* source) {
@@ -1989,7 +2363,9 @@ static bool g_actor_search_native = true;
 static u64 g_actor_search_native_nodes;
 static u64 g_actor_search_native_runs;
 
-static inline const u8* bw_search_word(CPUState* cpu, u32 address) {
+// Inline: out of line, the call and its three saved registers were most of its
+// cost (#503, Steam Deck: every word took the plain-RAM path); seven call sites.
+static inline __attribute__((always_inline)) const u8* bw_search_word(CPUState* cpu, u32 address) {
     if ((address & 3u) != 0u)
         return NULL;
     return get_ram_ptr(cpu, address, 4u, NULL);
@@ -2132,21 +2508,50 @@ static bool g_direct_call_trace;
 // Conservative by construction: `simple` is off whenever an address-independent
 // check could refuse, and the address lists always include Forest Water's and
 // the draw tags' addresses whether or not those features are on.
-static BwHostSkipFast g_skip_fast = {0u, {0u, 0u}, {0xFFFFFFFFu, 0xFFFFFFFFu}, {0u, 0u}};
+static BwHostSkipFastV4 g_skip_fast = {{0u, {0u, 0u}, {0xFFFFFFFFu, 0xFFFFFFFFu}, {0u, 0u}}};
 static bool g_skip_fast_on;
 static bool g_skip_verify; // BLUEWAKE_DIRECT_SKIP_VERIFY=1: the counts at exit
-static void host_skip_fast_refresh(void) {
-    if (!g_skip_fast_on)
-        return;
-    g_skip_fast.single[0] = g_module1_raw_base != 0u ? g_module1_raw_base + 0xD4u : 0u;
-    g_skip_fast.single[1] = bluewake_forest_water_tree_timer_check;
-    g_skip_fast.range_first[0] = BLUEWAKE_PARTICLE_DRAW_FIRST;
-    g_skip_fast.range_span[0] = BLUEWAKE_PARTICLE_DRAW_LAST - BLUEWAKE_PARTICLE_DRAW_FIRST;
-    g_skip_fast.range_first[1] = BLUEWAKE_WAKE_DRAW_FIRST;
-    g_skip_fast.range_span[1] = BLUEWAKE_WAKE_DRAW_LAST - BLUEWAKE_WAKE_DRAW_FIRST;
-    g_skip_fast.simple = !g_diagnostics_block_skip && !bluewake_jump_button_armed &&
-                         !g_overlap_watch_until_control;
+// A single address the module could meet as a constant target in the main
+// executable's code; the gate cannot stand for the singles test then.
+static bool host_skip_single_in_main_code(u32 address) {
+    return address >= BW_GATE_MAIN_FIRST && address < BW_GATE_MAIN_END;
 }
+static void host_skip_fast_refresh(void) {
+    if (!g_skip_fast_on) {
+        g_direct_gate.bits.closed = 1u;
+        return;
+    }
+    g_skip_fast.base.single[0] = g_module1_raw_base != 0u ? g_module1_raw_base + 0xD4u : 0u;
+    g_skip_fast.base.single[1] = bluewake_forest_water_tree_timer_check;
+    g_skip_fast.base.range_first[0] = BLUEWAKE_PARTICLE_DRAW_FIRST;
+    g_skip_fast.base.range_span[0] = BLUEWAKE_PARTICLE_DRAW_LAST - BLUEWAKE_PARTICLE_DRAW_FIRST;
+    g_skip_fast.base.range_first[1] = BLUEWAKE_WAKE_DRAW_FIRST;
+    g_skip_fast.base.range_span[1] = BLUEWAKE_WAKE_DRAW_LAST - BLUEWAKE_WAKE_DRAW_FIRST;
+    // Bit 0: the inline path may answer; bits 1..5: the stage select's hooks,
+    // which only a v4 module reads (direct_skip.h, #524). A v3 module never gets
+    // the fast path while the stage select is live, so it never sees them.
+    const bool simple = !g_diagnostics_block_skip && !bluewake_jump_button_armed &&
+                        !g_overlap_watch_until_control;
+    g_skip_fast.base.simple = simple ? 1u | (bluewake_stage_select_live ? BW_SKIP_KNOWN_ALL : 0u) : 0u;
+    // The gate (#552) answers constant targets in the main executable's code
+    // without the address test, and all five stage-select hooks are there: keep
+    // it closed while the stage select is live, so those calls take the
+    // address test and its hook bits (exact; the gate's gain then waits).
+    g_direct_gate.bits.closed = !simple || bluewake_stage_select_live ||
+                                host_skip_single_in_main_code(g_skip_fast.base.single[0]) ||
+                                host_skip_single_in_main_code(g_skip_fast.base.single[1]);
+    _Static_assert(BLUEWAKE_STAGE_SELECT_CHANGE == BW_SKIP_KNOWN_CHANGE &&
+                       BLUEWAKE_STAGE_SELECT_DATA_SELECT == BW_SKIP_KNOWN_DATA_SELECT &&
+                       BLUEWAKE_STAGE_SELECT_EXECUTE == BW_SKIP_KNOWN_EXECUTE &&
+                       BLUEWAKE_STAGE_SELECT_PLAY_EXECUTE == BW_SKIP_KNOWN_PLAY_EXECUTE &&
+                       BLUEWAKE_STAGE_SELECT_MENU_DELETE == BW_SKIP_KNOWN_MENU_DELETE,
+                   "the module's known stage-select watches match stage_select.h");
+}
+_Static_assert(BW_SKIP_RANGE0_FIRST == BLUEWAKE_PARTICLE_DRAW_FIRST &&
+               BW_SKIP_RANGE0_LAST == BLUEWAKE_PARTICLE_DRAW_LAST &&
+               BW_SKIP_RANGE1_FIRST == BLUEWAKE_WAKE_DRAW_FIRST &&
+               BW_SKIP_RANGE1_LAST == BLUEWAKE_WAKE_DRAW_LAST,
+               "direct_skip.h's ranges are the ones host_skip_fast_refresh hands over");
 static u64 g_direct_call_queries, g_direct_call_allowed;
 
 /* Read-only handshake for direct calls. Use the same dynamic predicate as
@@ -3573,6 +3978,14 @@ static inline bool host_publish_changed_sources(
     return true;
 }
 
+// The gate's pi_pending byte: what the plain check reads as
+// *bw_host_pi_cause & *bw_host_pi_mask. The PI registers change only while the
+// sources are dirty (#503 M4-T02) or in the main loop between turns (the PE
+// commits), so it is taken where the dirty flag clears and before each dispatch.
+static void host_direct_gate_pi(void) {
+    g_direct_gate.bits.pi_pending = (g_interrupts.pi_cause & g_interrupts.pi_mask) != 0u;
+}
+
 static void host_refresh_interrupt_sources(CPUState* cpu) {
     if (!g_interrupt_sources_dirty)
         return;
@@ -3586,7 +3999,9 @@ static void host_refresh_interrupt_sources(CPUState* cpu) {
     // the distances invariant: the sync and the deadline both measure the same
     // cycle-domain lag, so a sync that advances a device cursor by n also
     // advances the elapsed term behind that device's deadline by n.
-    if (!host_publish_changed_sources(&sources))
+    const bool changed = host_publish_changed_sources(&sources);
+    host_direct_gate_pi();
+    if (!changed)
         return;
     bluewake_cycle_domain_rebudget(&g_cycle_domain, cpu);
 }
@@ -4685,6 +5100,70 @@ static void host_si_complete_pad_transfer(u32 control) {
    to the game seeing it. */
 static bool g_input_log_enabled;
 
+/* Input delay (docs/planning/2026-12-01-input_latency, #493). SDL's controller
+   state is refreshed only when its events are pumped: at a present, and on
+   Vulkan at each retrace before the pacing sleep. BLUEWAKE_INPUT_REFRESH=1
+   (opt-in; Config, "Read input just before the game does") pumps SDL's events
+   right before the latch, so the game reads the
+   controllers and the keyboard as they are now, and applies mouse buttons, the
+   wheel and gyro reports there (mouse_camera.c, early_events.h); the events
+   stay queued for Aurora's poll_events and the menus.
+   BLUEWAKE_INPUT_LATENCY=1 logs the state's age at each latch and the time from
+   a press's latch to the next presents, with a summary every 10 seconds. */
+static bool g_input_refresh_enabled;
+static bool g_input_latency_enabled;
+static bool g_input_latency_service_pumps; // Vulkan: service_present pumps SDL's events
+static InputLatency g_input_latency;
+static u64 g_input_latency_window_ns;
+
+static u64 host_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+
+static void host_input_latency_summary(u64 now_ns) {
+    if (g_input_latency_window_ns == 0u) {
+        g_input_latency_window_ns = now_ns;
+        return;
+    }
+    if (now_ns - g_input_latency_window_ns < 10000000000ull)
+        return;
+    InputLatency* il = &g_input_latency;
+    const u32 ages = il->n_ages, presses = il->n_first;
+    const u32 age_med = il_percentile(il->ages_us, ages, 50u);
+    const u32 age_p95 = il_percentile(il->ages_us, ages, 95u);
+    const u32 age_max = il_percentile(il->ages_us, ages, 100u);
+    const u32 first_med = il_percentile(il->first_us, presses, 50u);
+    const u32 first_p95 = il_percentile(il->first_us, presses, 95u);
+    unsigned early_applied = 0u, early_skipped = 0u;
+    bluewake_mouse_camera_early_counts(&early_applied, &early_skipped);
+    fprintf(stderr,
+            "[input-latency] summary retrace=%llu latches=%u age_us median=%u p95=%u max=%u "
+            "presses=%u latch_to_first_present_us median=%u p95=%u untimed=%u "
+            "early_events applied=%u skipped_at_present=%u\n",
+            (unsigned long long)g_host_retrace_count, ages, age_med, age_p95, age_max, presses,
+            first_med, first_p95, il->dropped, early_applied, early_skipped);
+    il_window_reset(il);
+    g_input_latency_window_ns = now_ns;
+}
+
+/* desktop_menu.cpp's overlay calls this at every game-frame present (inside the
+   frame, just before it is submitted; Aurora pumps SDL's events right after). */
+void bluewake_input_latency_present(void) {
+    if (!g_input_latency_enabled)
+        return;
+    const u64 now = host_now_ns();
+    IlPress done[IL_PENDING];
+    const u32 n = il_note_present(&g_input_latency, now, done, IL_PENDING);
+    for (u32 i = 0; i < n; ++i)
+        fprintf(stderr,
+                "[input-latency] press buttons=0x%04X latch_to_present_us=%u,%u,%u\n",
+                (unsigned)done[i].buttons, done[i].to_present_us[0], done[i].to_present_us[1],
+                done[i].to_present_us[2]);
+    il_note_refresh(&g_input_latency, now);
+}
+
 static int host_stick_direction(int x, int y) {
     if (x * x + y * y < 30 * 30) return 0;
     static const int sectors[3][3] = {{6, 7, 8}, {5, 0, 1}, {4, 3, 2}};
@@ -4733,6 +5212,12 @@ static void host_si_latch_pad_poll(void) {
 
     DolPadState live_pad[4] = {{0}};
     if (g_live_pad_enabled) {
+        if (g_input_refresh_enabled) {
+            SDL_PumpEvents(); // gamepads and the keyboard state, and the queue
+            bluewake_mouse_camera_take_early_events();
+            if (g_input_latency_enabled)
+                il_note_refresh(&g_input_latency, host_now_ns());
+        }
         (void)dol_platform_pad_read(live_pad);
         bluewake_mouse_camera_pad(&live_pad[0]);
     } else if (bluewake_mouse_camera_scripted()) {
@@ -4756,6 +5241,11 @@ static void host_si_latch_pad_poll(void) {
         host_pad_trace(channel, pad, buttons);
         if (g_input_log_enabled && channel == 0u)
             host_input_log_read(pad, buttons);
+        if (g_input_latency_enabled && channel == 0u) {
+            const u64 now = host_now_ns();
+            (void)il_note_latch(&g_input_latency, now, buttons);
+            host_input_latency_summary(now);
+        }
         if (g_pad_trace && channel == 0u && buttons != 0u &&
             g_pad_active_reports < 16u) {
             fprintf(stderr,
@@ -5178,10 +5668,23 @@ static bool host_graphics_guest_resolve_uncached(
     // look it up at the linked address it came from: Molgera's sand floor
     // (d_a_bwdg's GFSetArray of its texture coordinates) was skipped every
     // frame and the arena had no floor (issue #126).
+    //
+    // A texture or palette's address reaches GX through SETIMAGE3 or
+    // LOADTLUT0, which hold only bits 5-25: a module's texture at 0xC1856760
+    // (d_a_obj_tapestry's cloth, Earth Temple) arrives as 0x01856760. MEM1
+    // past the retail 24 MiB holds no GX data (the callback sentinel and the
+    // raw REL staging window), so such an address is a module's linked
+    // address with its top bits dropped: look it up at 0xC0000000 | address.
+    // Not from module 1 (0x81F80000) on: it sits in RAM there, and its
+    // alias holds other bytes (its relocated pointers) than that RAM. The art
+    // fixes' windows above it (host_art_fix_windows) are read the same way.
     {
-        const u32 linked = (address & 0xC0000000u) == 0x40000000u
-                               ? address | 0x80000000u
-                               : address;
+        u32 linked = (address & 0xC0000000u) == 0x40000000u
+                         ? address | 0x80000000u
+                         : address;
+        if ((address >= GC_MAIN_RAM_SIZE && address < (BLUEWAKE_DYNAMIC_SCRATCH_LIMIT & 0x3FFFFFFFu)) ||
+            (address >= (HOST_ART_FIX_WINDOW_BASE & 0x3FFFFFFFu) && address < (HOST_ART_FIX_WINDOW_END & 0x3FFFFFFFu)))
+            linked = address | 0xC0000000u;
         u8* alias = NULL;
         u32 alias_offset = 0u;
         // The translation worker's thread: see g_guest_alias_lock.
@@ -5257,6 +5760,17 @@ static void host_sync_audio_cycles(CPUState* cpu) {
     if (elapsed_cycles == 0u)
         return;
     dol_audio_dma_advance_stream(&g_audio_dma, elapsed_cycles);
+    // Speeding up (turbo.c): the sound is skipped, but the DMA's cadence and its
+    // AID interrupt still advance, so the guest's audio thread retires its tasks
+    // at the times the game set them. The device's queue drains while this
+    // happens, so the first moment after the key is let go plays from empty.
+    if (bluewake_turbo_active()) {
+        u64 pending = elapsed_cycles;
+        u32 address = 0;
+        while (dol_audio_dma_advance(&g_audio_dma, pending, &address))
+            pending = 0u;
+        return;
+    }
     if (!dol_audio_dma_consume_pcm16_stereo_work(
             &g_audio_dma, elapsed_cycles, host_audio_dma_read_guest, cpu))
         return;
@@ -5454,17 +5968,24 @@ static void host_sync_vi_cycles(CPUState* cpu) {
         host_trace_bgm_stream(cpu, 0u);
 #endif
         aurora_backend_service_present();
+        if (g_input_latency_service_pumps)
+            il_note_refresh(&g_input_latency, host_now_ns());
+        if (__builtin_expect(!g_boot_writes_captured, 0))
+            host_boot_writes_capture(cpu);
         host_mods_reapply(cpu);
         bluewake_game_options_retrace(cpu);
         bluewake_mouse_camera_retrace();
         bluewake_jump_button_retrace();
         host_skip_fast_refresh();  // the jump button may have armed
         bluewake_sprint_retrace();
+        bluewake_turbo_retrace();
         bluewake_fps_watch_retrace();
         bluewake_fast_load_retrace(bluewake_host_thread_cpu_us());
         bluewake_quick_doors_retrace();
         bluewake_hd_look_retrace(cpu);
         bluewake_haptics_retrace();
+        if (__builtin_expect(bluewake_stage_select_key_test_count != 0u, 0))
+            bluewake_stage_select_key_test(g_host_retrace_count);
         if (g_wall_pace_enabled && !bluewake_fast_load_fast_forward())
             host_wall_pace(g_host_retrace_count);
         if (g_perf_log_enabled)
@@ -6453,8 +6974,9 @@ static bool host_bundle_defaults(char* module, size_t module_size) {
 #endif
 }
 
-/* BLUEWAKE_ASPECT: the picture's shape. 4:3 is the game's own; 16:10, 16:9 and
-   21:9 turn on the matching widescreen mod (a wider camera, culling and HUD) and
+/* BLUEWAKE_ASPECT: the picture's shape. 4:3 is the game's own; 16:10, 16:9,
+   21:9, 64:27 (2560x1080) and 43:18 (3440x1440) turn on the matching widescreen
+   mod (a wider camera, culling and HUD) and
    ask the renderer for a frame buffer of that shape (DOL_AURORA_ASPECT_RATIO),
    which also sizes the window unless DOL_AURORA_WINDOW does. Explicit
    BLUEWAKE_MODS or DOL_AURORA_ASPECT_RATIO settings are kept. */
@@ -6481,8 +7003,19 @@ static void host_apply_aspect(void) {
         // look further up or down): the follow camera starts a little
         // further back, as one notch of the wheel out would put it.
         setenv("BLUEWAKE_CAMERA_DISTANCE", "1.12", 0);
+    } else if (strcmp(aspect, "64:27") == 0 || strcmp(aspect, "43:18") == 0) {
+        // The two shapes ultrawide monitors actually are: 2560x1080 and
+        // 3440x1440. 21:9 is 21/9 = 2.3333, which is 40 pixels of black bars
+        // beside the picture on a 3440x1440 panel; these are the panels' own
+        // ratios, so the picture reaches the edge. Same rule as 21:9 for the
+        // camera and the crop.
+        const bool pane = strcmp(aspect, "43:18") == 0;
+        mod = pane ? "widescreen4318" : "widescreen6427";
+        ratio = pane ? "2.3889" : "2.3704";
+        crop = pane ? 24.f / 43.f : 9.f / 16.f;
+        setenv("BLUEWAKE_CAMERA_DISTANCE", "1.12", 0);
     } else {
-        fprintf(stderr, "[aspect] unknown BLUEWAKE_ASPECT=%s (4:3, 16:10, 16:9 or 21:9); keeping 4:3\n", aspect);
+        fprintf(stderr, "[aspect] unknown BLUEWAKE_ASPECT=%s (4:3, 16:10, 16:9, 21:9, 64:27 or 43:18); keeping 4:3\n", aspect);
         return;
     }
     setenv("DOL_AURORA_ASPECT_RATIO", ratio, 0);
@@ -6579,6 +7112,9 @@ static HostStateRequest g_state_requests[HOST_STATE_MAX_REQUESTS];
 static u32 g_state_request_count;
 static volatile bool g_state_hotkey_save;
 static volatile bool g_state_hotkey_load;
+// The menu's save state slots (1..BLUEWAKE_STATE_SLOTS): the slot the pending
+// save or load is for, 0 for F5's quick-<retrace> file and F8's last state.
+static volatile int g_state_hotkey_slot;
 static bool g_state_save_armed;
 static u64 g_state_armed_retrace;
 static u64 g_state_poll_retrace = UINT64_MAX;
@@ -6601,6 +7137,56 @@ typedef struct HostStateHeader {
     u32 aurora;
     char game_id[8];
 } HostStateHeader;
+
+// Whether saving was off (card_runtime.c) where a state was taken: set as it is
+// saved (host_state_fields_update), and after a load it turns saving off in
+// this run too. A load never turns it back on.
+static bool g_state_saving_off;
+
+static void host_state_fields_update(void) { g_state_saving_off = bluewake_card_runtime_writes_refused(); }
+
+// A state's game is in memory (MEM1, ARAM and the REL data), before its
+// HOSTVARS: what each feature keeps of the game outside it is put right or
+// forgotten. The rule: this session's settings win. Every mod, game option
+// and HD look setting, and what it writes into the game, follows what the
+// player has set now, not what was set when the state was taken. Only facts
+// about that game travel with the state (HOSTVARS): whether a file is going
+// and the stage select's way back, and whether saving was off (a load can
+// turn it off, never on). Those are restored after this and win; for a state
+// from before they were saved, what is read here from the game stays.
+//
+// BLUEWAKE_STATE_REAPPLY=0 (the benchmarks set it) leaves the state's game as
+// it was saved instead: no mod or option values, sprint speed, instant text or
+// HD sky are put to this session's, so guest checkpoints from one state agree
+// byte for byte between runs and builds whatever their settings. The facts
+// above still follow the state; of them, only saving off writes the game's
+// memory (the no-card messages reworded, which a state from such a session
+// already holds).
+static bool host_state_reapply(void) {
+    static int reapply = -1;
+    if (reapply < 0) {
+        const char* value = getenv("BLUEWAKE_STATE_REAPPLY");
+        reapply = !(value != NULL && value[0] == '0');
+        if (!reapply)
+            fprintf(stderr, "[state] BLUEWAKE_STATE_REAPPLY=0: a loaded state's game keeps the settings it was "
+                            "saved with\n");
+    }
+    return reapply != 0;
+}
+
+static void host_features_state_loaded(CPUState* cpu) {
+    const bool reapply = host_state_reapply();
+    if (reapply)
+        host_boot_writes_state_loaded(cpu);
+    bluewake_card_runtime_state_loaded(cpu, false);
+    bluewake_stage_select_state_loaded(cpu);
+    bluewake_game_options_state_loaded(reapply);
+    bluewake_hd_look_state_loaded(reapply);
+    bluewake_sprint_state_loaded(cpu, reapply);
+    bluewake_mouse_camera_state_loaded();
+    bluewake_climb_state_loaded();
+    bluewake_letterbox_state_loaded();
+}
 
 #define HS_FIELD(x) {#x, (void*)&(x), (uint32_t)sizeof(x)}
 static const BwStateField k_host_state_fields[] = {
@@ -6695,6 +7281,13 @@ static const BwStateField k_host_state_fields[] = {
     HS_FIELD(g_save_trigger_length), HS_FIELD(g_save_trigger_value),
     HS_FIELD(g_save_route_page_presses), HS_FIELD(g_save_route_script_suppressed),
     HS_FIELD(g_live_takeover), HS_FIELD(g_player_route_waiting),
+    // Host features: the stage select's file and way back (stage_select.h),
+    // and saving off.
+    HS_FIELD(bluewake_stage_select_in_game), HS_FIELD(bluewake_stage_select_kept),
+    HS_FIELD(bluewake_stage_select_kept_place), HS_FIELD(bluewake_stage_select_kept_time),
+    HS_FIELD(bluewake_stage_select_kept_date), HS_FIELD(bluewake_stage_select_kept_half),
+    HS_FIELD(bluewake_stage_select_used), HS_FIELD(bluewake_stage_select_going_back),
+    HS_FIELD(bluewake_stage_select_restore_time), HS_FIELD(g_state_saving_off),
 };
 #undef HS_FIELD
 
@@ -6745,6 +7338,8 @@ static bool host_state_save(const char* path, CPUState* cpu,
         free(gx);
         return false;
     }
+    // Guest memory as the game left it: no cutscene bars held away by Native cutscene framing.
+    bluewake_letterbox_state_saving(cpu);
     HostStateHeader header;
     host_state_header(&header, cpu, mod);
     bool ok = bw_state_write_chunk(writer, "HEADER", &header, sizeof header);
@@ -6786,6 +7381,7 @@ static bool host_state_save(const char* path, CPUState* cpu,
                                         sizeof(*g_cycle_vi_clock));
     u8* vars = NULL;
     u64 vars_size = 0u;
+    host_state_fields_update();
     if (bw_state_fields_pack(k_host_state_fields,
                              (u32)(sizeof k_host_state_fields / sizeof k_host_state_fields[0]),
                              &vars, &vars_size)) {
@@ -6891,10 +7487,9 @@ static bool host_state_load(const char* path, CPUState* cpu,
             goto done;
     }
     if (saved.mod_mask != here.mod_mask)
-        fprintf(stderr,
-                "[state] warning: saved with mods 0x%X, this run has 0x%X (their code "
-                "differs; per-frame mod writes follow this run)\n",
-                saved.mod_mask, here.mod_mask);
+        fprintf(stderr, "[state] saved with mods 0x%X, this run has 0x%X: %s\n", saved.mod_mask, here.mod_mask,
+                host_state_reapply() ? "their code and values follow this run"
+                                     : "their code follows this run, their values stay the state's");
     if (saved.dsp_hle != here.dsp_hle)
         fprintf(stderr, "[state] warning: saved with DSP %s, this run is %s\n",
                 saved.dsp_hle ? "HLE" : "LLE/off", here.dsp_hle ? "HLE" : "LLE/off");
@@ -7015,8 +7610,15 @@ static bool host_state_load(const char* path, CPUState* cpu,
     else
         fprintf(stderr, "[state] warning: no VI clock in the state\n");
 
+    host_features_state_loaded(cpu);
+    g_boot_writes_captured = true;  // the game in memory is the state's now
+    // Whether a person took the pad over is this session's, not the state's: a
+    // state saved while playing would otherwise turn a test run's pad script off
+    // (the field stays in the state's host variables for older builds).
+    const bool live_takeover = g_live_takeover;
     chunk = bw_state_find(&reader, "HOSTVARS");
     uint32_t restored = 0u, missing = 0u, mismatched = 0u;
+    g_state_saving_off = false;
     // Old states have no pending queue. Never retain completions from the future.
     memset(&g_dvd_completions, 0, sizeof(g_dvd_completions));
     if (chunk == NULL ||
@@ -7036,6 +7638,10 @@ static bool host_state_load(const char* path, CPUState* cpu,
         (g_interrupts.pi_cause & DOL_PI_CAUSE_PE_FINISH) != 0u;
     if (pe != NULL)
         memcpy(&g_interrupts.pe_token, pe->data, (size_t)pe->size);
+    g_live_takeover = live_takeover;
+    if (g_state_saving_off)
+        bluewake_card_runtime_state_loaded(cpu, true);
+    bluewake_stage_select_state_report();
     chunk = bw_state_find(&reader, "LOOPVARS");
     if (chunk != NULL) {
         const BwStateField loop_fields[] = {
@@ -7133,6 +7739,42 @@ static bool host_state_latest(char* out, size_t size) {
     }
     closedir(dir);
     return found;
+}
+
+// A menu slot's file: slot-N.bwstate beside the quick states.
+static bool host_state_slot_path(int slot, char* out, size_t size) {
+    if (slot < 1 || slot > BLUEWAKE_STATE_SLOTS)
+        return false;
+    return snprintf(out, size, "%s/slot-%d.bwstate", host_state_dir(), slot) < (int)size;
+}
+
+// The menu's Save / Load for one slot, at the game's next clean point, as F5 / F8.
+void bluewake_save_state_slot(int slot, bool load) {
+    if (slot < 1 || slot > BLUEWAKE_STATE_SLOTS)
+        return;
+    g_state_hotkey_slot = slot;
+    if (load)
+        g_state_hotkey_load = true;
+    else
+        g_state_hotkey_save = true;
+}
+
+bool bluewake_state_slot_info(int slot, char* when, size_t size) {
+    char path[1100];
+    struct stat info;
+    if (!host_state_slot_path(slot, path, sizeof path) || stat(path, &info) != 0 || !S_ISREG(info.st_mode))
+        return false;
+    if (when != NULL && size != 0) {
+        const time_t taken = info.st_mtime;
+        struct tm local;
+#if defined(_WIN32)
+        localtime_s(&local, &taken);
+#else
+        localtime_r(&taken, &local);
+#endif
+        strftime(when, size, "%Y-%m-%d %H:%M", &local);
+    }
+    return true;
 }
 
 // BLUEWAKE_STATE_TEST_LOAD=retrace (testing only): F8 at that retrace, once.
@@ -7297,6 +7939,7 @@ static void draw_done_service(void) {
 
 // F5 / F8 from the window's event observer (mouse_camera.c), main thread.
 void bluewake_save_state_hotkey(bool load) {
+    g_state_hotkey_slot = 0;
     if (load)
         g_state_hotkey_load = true;
     else
@@ -7374,11 +8017,19 @@ static void host_state_try_save(CPUState* cpu, const StaticRecompModuleDesc* mod
     }
     if (g_state_hotkey_save) {
         g_state_hotkey_save = false;
+        const int slot = g_state_hotkey_slot;
         char path[1100];
         mkdir(host_state_dir(), 0755);
-        snprintf(path, sizeof path, "%s/quick-%llu.bwstate", host_state_dir(),
-                 (unsigned long long)g_host_retrace_count);
-        bluewake_status_post(host_state_save(path, cpu, mod, loop) ? "State saved" : "State not saved");
+        if (slot > 0) {
+            char text[48];
+            const bool saved = host_state_slot_path(slot, path, sizeof path) && host_state_save(path, cpu, mod, loop);
+            snprintf(text, sizeof text, saved ? "Saved to slot %d" : "Slot %d not saved", slot);
+            bluewake_status_post(text);
+        } else {
+            snprintf(path, sizeof path, "%s/quick-%llu.bwstate", host_state_dir(),
+                     (unsigned long long)g_host_retrace_count);
+            bluewake_status_post(host_state_save(path, cpu, mod, loop) ? "State saved" : "State not saved");
+        }
     }
     g_state_save_armed = false;
 }
@@ -7399,7 +8050,25 @@ static inline void host_state_turn(CPUState* cpu, const StaticRecompModuleDesc* 
         if (g_state_hotkey_load) {
             g_state_hotkey_load = false;
             const char* unsafe = host_state_unsafe_reason(cpu, loop);
-            if (g_state_last_path[0] == '\0' &&
+            const int slot = g_state_hotkey_slot;
+            char slot_path[1100];
+            if (slot > 0) {
+                char text[48];
+                if (!bluewake_state_slot_info(slot, NULL, 0) ||
+                    !host_state_slot_path(slot, slot_path, sizeof slot_path)) {
+                    fprintf(stderr, "[state] load: slot %d is empty\n", slot);
+                    snprintf(text, sizeof text, "Slot %d is empty", slot);
+                } else if (unsafe != NULL) {
+                    fprintf(stderr, "[state] load: not now (%s)\n", unsafe);
+                    snprintf(text, sizeof text, "Slot %d not loaded: the game was busy", slot);
+                } else if (!host_state_load(slot_path, cpu, mod, loop)) {
+                    fprintf(stderr, "[state] load failed; the machine may be inconsistent\n");
+                    snprintf(text, sizeof text, "Slot %d not loaded", slot);
+                } else {
+                    snprintf(text, sizeof text, "Slot %d loaded", slot);
+                }
+                bluewake_status_post(text);
+            } else if (g_state_last_path[0] == '\0' &&
                 !host_state_latest(g_state_last_path, sizeof g_state_last_path)) {
                 fprintf(stderr, "[state] load: no state in %s yet (F5 saves one)\n", host_state_dir());
                 bluewake_status_post("No state yet (F5 saves one)");
@@ -7420,10 +8089,34 @@ static inline void host_state_turn(CPUState* cpu, const StaticRecompModuleDesc* 
         host_state_try_save(cpu, mod, loop, retrace_boundary);
 }
 
+// BLUEWAKE_NO_GAMESCOPE_WSI took effect (set at the top of main, read where vsync is chosen).
+static bool g_host_no_gamescope_wsi;
+
 int main(int argc, char** argv) {
     // The options menu's saved choices, before anything reads the environment.
     bluewake_settings_load();
     host_apply_aspect();
+#if defined(__linux__) && !defined(__ANDROID__)
+    // BLUEWAKE_NO_GAMESCOPE_WSI=1 (Config > Performance): present through Xwayland with FIFO and
+    // four swap-chain images instead of gamescope's Vulkan WSI layer. In Steam Deck Game Mode the
+    // layer held the game in present ~100 ms a second at a busy Outset view with Smooth Motion
+    // (26.3-27.3 game frames a second; 29.9-30.0 this way, presents 16.7 ms apart, spread 0.7 ms).
+    // Mailbox through Xwayland was as fast but felt choppy: a newer frame replaced one not yet
+    // shown. FIFO shows each frame; the fourth image keeps it from holding the game, as three did
+    // (27.8). The Vulkan loader and Mesa read these when the renderer starts Vulkan, so they are
+    // set here, before anything does (#586). A value set before BlueWake starts wins.
+    g_host_no_gamescope_wsi = false;
+    {
+        const char* no_wsi = getenv("BLUEWAKE_NO_GAMESCOPE_WSI");
+        if (no_wsi != NULL && no_wsi[0] == '1' && getenv("GAMESCOPE_WAYLAND_DISPLAY") != NULL) {
+            setenv("ENABLE_GAMESCOPE_WSI", "0", 1);
+            setenv("vk_x11_override_min_image_count", "4", 0);
+            g_host_no_gamescope_wsi = true;
+            fprintf(stderr, "[present] gamescope's WSI layer off: FIFO through Xwayland, %s swap-chain images\n",
+                    getenv("vk_x11_override_min_image_count"));
+        }
+    }
+#endif
 #if defined(__APPLE__) || defined(__ANDROID__)
     // Draw fusion (RecompCore patch 0166, Elliott Tate): a display list's strips
     // as one draw, a tenth of the draws. On for Windows and Linux, where it has
@@ -7493,6 +8186,25 @@ int main(int argc, char** argv) {
 
     GetModuleFn get_module = (GetModuleFn)dlsym(lib, "staticrecomp_get_module");
     if (!get_module) { fprintf(stderr, "dlsym: %s\n", dlerror()); return 1; }
+#if defined(__linux__) && !defined(__ANDROID__)
+    // The module's code on 2 MB pages (not on Android: the APK keeps the module
+    // uncompressed inside itself, and SELinux may refuse the remap; #558) (module_hugepages.h; opt-in), before any
+    // of it runs.
+    {
+        const char* huge_env = getenv("BLUEWAKE_MODULE_HUGEPAGES");
+        if (huge_env != NULL && strcmp(huge_env, "1") == 0) {
+            uintptr_t moved_start = 0;
+            size_t moved = 0;
+            const char* why = "";
+            if (bluewake_module_text_hugepages(dylib_path, &moved_start, &moved, &why)) {
+                fprintf(stderr, "[module] huge pages: %zu MB of code copied, %zu MB on huge pages\n",
+                        moved >> 20, bluewake_module_text_huge_kb((const void*)moved_start) >> 10);
+            } else {
+                fprintf(stderr, "[module] huge pages: off (%s)\n", why);
+            }
+        }
+    }
+#endif
 
     const StaticRecompModuleDesc* mod = get_module();
     if (!bluewake_guest_checkpoint_interval(
@@ -7757,14 +8469,38 @@ int main(int argc, char** argv) {
         if (getenv("WAYLAND_DISPLAY") != NULL)
             vsync = false;
 #endif
+        // BLUEWAKE_PRESENT_MAILBOX=1 (Config > Performance): Mailbox wherever BlueWake runs.
+        // Under gamescope (Steam Deck Game Mode) the FIFO wait holds the game thread the same
+        // way: with Smooth Motion presenting twice a game frame, two of the three swapchain
+        // images are always queued, and a frame that runs late waits for a vblank. Measured
+        // on a Steam Deck at 3x with the HD look: 27.3 -> 30.0 game frames a second (#586).
+        const char* mailbox_env = getenv("BLUEWAKE_PRESENT_MAILBOX");
+        // Not with gamescope's layer off: Mailbox through Xwayland drops in-between frames.
+        if (mailbox_env != NULL && mailbox_env[0] == '1' && !g_host_no_gamescope_wsi)
+            vsync = false;
         if (vsync_env != NULL && vsync_env[0] != '\0')
             vsync = vsync_env[0] != '0';
+        const char* dumps_env = getenv("BLUEWAKE_TEXTURE_DUMPS");
+        const bool texture_dumps = dumps_env != NULL && dumps_env[0] == '1';
+        if (texture_dumps) {
+            // With the dumps, the log names each missing texture's file once.
+            setenv("DOL_AURORA_TEXTURE_REPORT_MISSING", "1", 0);
+        }
+        // BLUEWAKE_TEXTURE_PACK_KEEP_TABLES=1 (Mods: "Keep the game's shading
+        // tables"): a pack's files for the game's toon tables are left out, so
+        // the game shades with its own (texture_pack_tables.h).
+        const char* keep_tables = getenv("BLUEWAKE_TEXTURE_PACK_KEEP_TABLES");
+        if (keep_tables != NULL && keep_tables[0] == '1')
+            setenv("DOL_AURORA_TEXTURE_PACK_SKIP", BLUEWAKE_TOON_TABLES, 0);
         const AuroraBackendConfig aurora_config = {
             .app_name = "BlueWake",
             .window_width = 960u,
             .window_height = 720u,
             .vsync = vsync,
-            .allow_texture_dumps = false,
+            /* BLUEWAKE_TEXTURE_DUMPS=1 (Mods: "Save the textures the pack lacks"):
+               each texture the pack misses is written once as an editable DDS
+               under the cache folder's texture_dumps. */
+            .allow_texture_dumps = texture_dumps,
             .info_logging = true,
             .graphics_logging = getenv("DOL_AURORA_RECOMP_GRAPHICS_LOG") != NULL,
             .force_untextured = false,
@@ -8146,6 +8882,7 @@ int main(int argc, char** argv) {
 
     DolLayout layout;
     if (!dol_load_into_ram(&cpu, dol_path, &layout)) { fprintf(stderr, "dol_load failed\n"); return 1; }
+    g_dol_layout = layout;
     printf("[host] DOL loaded: entry=%#010x bss=[%#010x,%#010x)\n",
            layout.entry_point, layout.bss_address, layout.bss_address + layout.bss_size);
 #ifdef BLUEWAKE_HAS_DSP_ADAPTER
@@ -8378,6 +9115,10 @@ int main(int argc, char** argv) {
                                        const u32*, CanSkipFn, void*, const BwHostSkipFast*, bool);
         DirectCallsV3Fn direct_calls_v3 = (DirectCallsV3Fn)
             dlsym(lib, "bluewake_composite_direct_calls_v3");
+        typedef int (*DirectCallsV4Fn)(bool, const bool*, const bool*, const u32*,
+                                       const u32*, CanSkipFn, void*, const BwHostSkipFastV4*, bool);
+        DirectCallsV4Fn direct_calls_v4 = (DirectCallsV4Fn)
+            dlsym(lib, "bluewake_composite_direct_calls_v4");
         const char* direct_env = getenv("BLUEWAKE_DIRECT_CALLS");
         const char* direct_trace = getenv("BLUEWAKE_DIRECT_CALL_TRACE");
         g_direct_call_trace = direct_trace != NULL && strcmp(direct_trace, "1") == 0;
@@ -8386,12 +9127,13 @@ int main(int argc, char** argv) {
                           getenv("BLUEWAKE_PER_BLOCK_TURNS") == NULL &&
                           dlsym(lib, "bluewake_set_edge_service") != NULL;
         // With the lazy overlap watch the host's answer depends on the address
-        // alone, so a module that can (v3) reads it inline instead of calling
-        // the host at every direct call. Not with the stage select, which has
-        // its own checks, or with the call trace, which counts the calls.
+        // alone, so a module that can reads it inline instead of calling the
+        // host at every direct call. v4 adds stage-select's fixed watches;
+        // older modules retain the v2 callback while stage selection is live.
         const char* verify_env = getenv("BLUEWAKE_DIRECT_SKIP_VERIFY");
-        bool want_fast = g_lazy_overlap && direct_calls_v3 != NULL && !bluewake_stage_select_live &&
-                         !g_direct_call_trace;
+        bool want_fast = g_lazy_overlap && !g_direct_call_trace &&
+                         (direct_calls_v4 != NULL ||
+                          (direct_calls_v3 != NULL && !bluewake_stage_select_live));
 #if BLUEWAKE_ENABLE_DEVELOPER_TRACING || BLUEWAKE_EDGE_CENSUS
         want_fast = false;
 #endif
@@ -8401,11 +9143,43 @@ int main(int argc, char** argv) {
         if (want_fast) {
             g_skip_fast_on = true;
             host_skip_fast_refresh();
-            enabled = direct_calls_v3(
-                want, &g_interrupt_sources_dirty, &g_guest_decrementer_pending,
-                &g_interrupts.pi_cause, &g_interrupts.pi_mask, host_direct_can_skip, NULL,
-                &g_skip_fast, verify);
+            if (direct_calls_v4 != NULL)
+                enabled = direct_calls_v4(
+                    want, &g_interrupt_sources_dirty, &g_guest_decrementer_pending,
+                    &g_interrupts.pi_cause, &g_interrupts.pi_mask,
+                    bluewake_stage_select_live ? host_direct_can_skip_stage_select
+                                               : host_direct_can_skip,
+                    NULL, &g_skip_fast, verify);
+            else
+                enabled = direct_calls_v3(
+                    want, &g_interrupt_sources_dirty, &g_guest_decrementer_pending,
+                    &g_interrupts.pi_cause, &g_interrupts.pi_mask, host_direct_can_skip, NULL,
+                    &g_skip_fast.base, verify);
             g_skip_fast_on = enabled;
+            host_skip_fast_refresh();
+            // The gate (direct_skip.h): the module reads one word inline before a
+            // direct call instead of calling its check. BLUEWAKE_DIRECT_GATE=1
+            // hands the word over and 0 keeps it closed, so every direct call
+            // takes the out-of-line check as before. Unset, it is open on
+            // Windows, Linux and the Mac, where it was measured (+12% on Windows
+            // and Linux desktops, +5.5% on a Steam Deck, +12.9% on an M3 Max,
+            // checkpoints identical), and closed on iPhone, iPad and Android
+            // until it is measured there. A module without the
+            // export never reads it.
+            typedef int (*DirectGateFn)(const volatile u32*);
+            DirectGateFn direct_gate = (DirectGateFn)dlsym(lib, "bluewake_composite_direct_gate");
+            const char* gate_env = getenv("BLUEWAKE_DIRECT_GATE");
+#if ((defined(_WIN32) || defined(__linux__)) && !defined(__ANDROID__)) || \
+    (defined(__APPLE__) && TARGET_OS_OSX)
+            const bool gate_default = true;
+#else
+            const bool gate_default = false;
+#endif
+            const bool want_gate = gate_env == NULL || gate_env[0] == '\0' ? gate_default
+                                                                            : strcmp(gate_env, "1") == 0;
+            host_direct_gate_pi();
+            g_direct_gate_on = enabled && direct_gate != NULL &&
+                               direct_gate(want_gate ? &g_direct_gate.word : NULL) == 1;
         } else {
             enabled = direct_calls != NULL && direct_calls(
                 want, &g_interrupt_sources_dirty, &g_guest_decrementer_pending,
@@ -8417,8 +9191,9 @@ int main(int argc, char** argv) {
             dlsym(lib, "bluewake_composite_edge_filter");
         if (edge_filter != NULL)
             edge_filter(enabled);
-        fprintf(stderr, "[chassis] direct-calls=%s inline-answer=%s%s\n", enabled ? "on" : "off",
-                g_skip_fast_on ? "on" : "off", g_skip_fast_on && verify ? " (verify)" : "");
+        fprintf(stderr, "[chassis] direct-calls=%s inline-answer=%s%s gate=%s\n", enabled ? "on" : "off",
+                g_skip_fast_on ? "on" : "off", g_skip_fast_on && verify ? " (verify)" : "",
+                g_direct_gate_on ? "on" : "off");
     }
     {
         typedef int (*NativeJ3DFn)(bool, bool (*)(void*, const CPUState*, u32), void*);
@@ -8462,13 +9237,16 @@ int main(int argc, char** argv) {
     const BluewakeGatherMode gather_mode = bluewake_gather_pipe_configure(
         set_gather_word, set_gather_bytes, dol_platform_gx_write,
         dol_platform_gx_write_bytes_available() ? dol_platform_gx_write_bytes : NULL,
-        host_feature_wanted("BLUEWAKE_GATHER_PIPE") ? "1" : "0", getenv("BLUEWAKE_GATHER_PIPE_BATCH"),
+        host_feature_wanted("BLUEWAKE_GATHER_PIPE") ? "1" : "0",
+        bluewake_gather_pipe_batch_option(getenv("BLUEWAKE_GATHER_PIPE_BATCH")),
         g_gx_fifo_trace || BLUEWAKE_EDGE_CENSUS);
     fprintf(stderr, "[chassis] gather-pipe=%s\n",
             gather_mode == BLUEWAKE_GATHER_BATCH ? "batch" :
             gather_mode == BLUEWAKE_GATHER_DIRECT ? "direct" : "off");
     host_mods_enable(lib, &cpu);
-    bluewake_game_options_enable(lib, &cpu, g_options_mod);
+    host_art_fix_windows();
+    bluewake_game_options_enable(lib, &cpu, g_options_mod, g_art_fixes_mod ? host_art_fix_window : NULL);
+    host_boot_writes_mark_options(lib);
     bluewake_forest_water_set_ftree_text(
         host_rel_section_linked_start(mod, 317u, 1u));
     host_skip_fast_refresh();  // Forest Water's tree-timer address
@@ -8476,8 +9254,11 @@ int main(int argc, char** argv) {
     bluewake_hd_look_reload();
     bluewake_mouse_camera_attach(&cpu);
     bluewake_climb_attach(&cpu);
+    bluewake_letterbox_attach(&cpu);
+    bluewake_opening_attach(&cpu);
     bluewake_jump_button_attach(&cpu);
     bluewake_sprint_attach(&cpu);
+    bluewake_turbo_attach();
     bluewake_fps_watch_attach(&cpu);
     bluewake_fast_load_attach(&cpu);
     bluewake_quick_doors_attach(&cpu);
@@ -8504,6 +9285,25 @@ int main(int argc, char** argv) {
                 "GXDrawDone's return\n");
     g_input_log_enabled = getenv("BLUEWAKE_INPUT_LOG") != NULL &&
                           strcmp(getenv("BLUEWAKE_INPUT_LOG"), "0") != 0;
+    {
+        const char* refresh = getenv("BLUEWAKE_INPUT_REFRESH");
+        g_input_refresh_enabled = refresh != NULL && strcmp(refresh, "0") != 0;
+        const char* latency = getenv("BLUEWAKE_INPUT_LATENCY");
+        g_input_latency_enabled = latency != NULL && strcmp(latency, "0") != 0;
+        il_init(&g_input_latency);
+        const char* api = dol_aurora_backend_name();
+        // window.cpp's follow_window_size pumps only on Vulkan.
+        g_input_latency_service_pumps =
+            g_input_latency_enabled && api != NULL && strcmp(api, "Vulkan") == 0;
+        const char* interp = getenv("DOL_AURORA_FRAME_INTERP");
+        if (g_input_latency_enabled)
+            fprintf(stderr,
+                    "[input-latency] on: backend=%s input_refresh=%s refresh_at_retrace=%s "
+                    "smooth_motion_at_start=%s (present mode: the [aurora] line above)\n",
+                    api != NULL ? api : "none", g_input_refresh_enabled ? "on" : "off",
+                    g_input_latency_service_pumps ? "yes" : "no",
+                    interp != NULL && strcmp(interp, "0") != 0 ? "on" : "off");
+    }
     pc_sample_start(&cpu);
     g_gx_flush_census = getenv("BLUEWAKE_GX_FLUSH_CENSUS") != NULL;
     g_gx_flush_min_retrace = bw_gx_flush_start(getenv("BLUEWAKE_GX_FLUSH_FROM"));
@@ -14309,6 +15109,7 @@ int main(int argc, char** argv) {
             g_turn_downcount_before_last_block = cpu.downcount;
         }
         bluewake_turn_entry_begin(&g_turn_entry, &cpu, cpu.pc);
+        host_direct_gate_pi(); // the main loop's PE commits change the PI cause
         int dispatched = mod->dispatch(&cpu, cpu.pc);
         if (turn_census)
             host_turn_exit_classify(&cpu, dispatched);
@@ -14402,8 +15203,13 @@ int main(int argc, char** argv) {
         if (g_runqueue_trace &&
             late_worker_callback_trace_reports < 48u &&
             blocks >= 31000000ull &&
+// bluewake-unwatched-begin
+            /* diagnostic only: a trace on refuses every skip (host_direct_can_skip),
+             * and a bare literal here would make the save routine a watch entry, one
+             * the inliner and the direct-call rewrite both refuse (#565). */
             ((dispatch_input_pc == 0x80328F40u &&
               dispatch_input_lr == 0x802B09C4u) ||
+// bluewake-unwatched-end
              dispatch_input_pc == 0x802B09C4u)) {
             fprintf(stderr,
                     "[sched] late-worker-callback #%u input=0x%08X "
@@ -14469,8 +15275,13 @@ int main(int argc, char** argv) {
         if (g_runqueue_trace &&
             late_scheduler_callback_trace_reports < 48u &&
             blocks >= 31000000ull &&
+// bluewake-unwatched-begin
+            /* diagnostic only: a trace on refuses every skip (host_direct_can_skip),
+             * and a bare literal here would make the save routine a watch entry, one
+             * the inliner and the direct-call rewrite both refuse (#565). */
             ((dispatch_input_pc == 0x80328F40u &&
               dispatch_input_lr == 0x802B4100u) ||
+// bluewake-unwatched-end
              dispatch_input_pc == 0x802B4100u)) {
             fprintf(stderr,
                     "[sched] late-scheduler-callback #%u input=0x%08X "
@@ -16258,6 +17069,13 @@ int main(int argc, char** argv) {
             skip_counts(&unsafe, &conservative, &inline_answers);
         fprintf(stderr, "[direct-skip] verify: inline=%llu unsafe=%llu conservative=%llu\n", inline_answers,
                 unsafe, conservative);
+        SkipCountsFn gate_counts = (SkipCountsFn)dlsym(lib, "bluewake_composite_direct_gate_counts");
+        if (gate_counts != NULL) {
+            unsafe = conservative = inline_answers = 0ull;
+            gate_counts(&unsafe, &conservative, &inline_answers);
+            fprintf(stderr, "[direct-gate] verify: answers=%llu unsafe=%llu conservative=%llu\n",
+                    inline_answers, unsafe, conservative);
+        }
     }
     fprintf(stderr,
             "[collision-provenance] summary ground_cross_returns=%llu "

@@ -22,13 +22,18 @@
 // and light (BLUEWAKE_HD_SKY): its palettes over every stage's own, its
 // brightness for the hour and its light schedule, from the pack's
 // optional/hd-sky, with HD's sky models (BLUEWAKE_HD_SKY_MODELS) and its blend
-// in linear light (BLUEWAKE_HD_SKY_LINEAR); each off until set to 1 (sky()).
+// in linear light (BLUEWAKE_HD_SKY_LINEAR); each off until set to 1 (sky()), but
+// the linear blend, which a pack imported from the HD disc turns on (bluewake_hd_look_defaults).
 // Read again by the settings menus.
 void bluewake_hd_look_reload(void);
 // The softer starting strengths for Aurora's parts; call before Aurora starts.
 void bluewake_hd_look_defaults(void);
 // Once per retrace.
 void bluewake_hd_look_retrace(CPUState* cpu);
+// A save state was loaded: HD's sky is found again in it at the next retrace.
+// Without `reapply`, a state's tables are taken only as the GameCube's, as
+// they were before this was added, so the state's game is left as saved.
+void bluewake_hd_look_state_loaded(bool reapply);
 
 extern bool bluewake_hd_distant_islands;
 

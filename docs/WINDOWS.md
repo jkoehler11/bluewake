@@ -1,7 +1,7 @@
 # BlueWake on Windows
 
-**Most players should download the ready-made Windows build** from the [Releases page](https://github.com/chrissotraidis/bluewake/releases/latest): unpack it,
-run `BlueWake.exe` and choose your own disc image (`.iso` or `.gcm`).
+Download `BlueWake-v0.14.0-windows-x64.zip` from the [latest release](https://github.com/chrissotraidis/bluewake/releases/latest).
+Unpack the whole ZIP, run `BlueWake.exe` and choose your own disc image (`.iso` or `.gcm`).
 
 If your browser or Windows says the download is a virus, see
 [If Windows says it's a virus](#if-windows-says-its-a-virus).
@@ -17,8 +17,7 @@ point in place of the iOS app shell.
 
 ## Status
 
-Windows is BlueWake's ready-made download. Since 0.5.0 (October 5) every Windows release is built from `main`
-on a maintainer's PC from their own disc, checked there, and published by Chris; the latest is 0.10.0. What each
+Chris builds and checks the Windows ZIP on his PC using his own disc. What each
 build was checked for, and what still needs a Windows PC, is in [Windows tasks](WINDOWS_TASKS.md); the release
 records are `docs/status/WINDOWS_BUILD_*.md`. The CI host build and its tests run on every pull request. The
 early history of the port (Elliott Tate's `windows-release` commits and the October 1 to 4 CI runs) is in
@@ -123,9 +122,10 @@ limits are tracked in the [reconciliation ledger](status/FORK_RECONCILIATION_202
 
 The `--gather-pipe` option also leaves the module ABI unchanged. It can be used
 with or without `--inline-fp` and records its helper hashes in build provenance.
-The Windows and Linux hosts use direct FIFO writes with such a module unless `BLUEWAKE_GATHER_PIPE=0` is set.
-With that enabled, `BLUEWAKE_GATHER_PIPE_BATCH=1` additionally requests batching
-on a backend that supports byte writes. Both require a module prepared with
+The Windows and Linux hosts use the gather pipe with such a module unless `BLUEWAKE_GATHER_PIPE=0` is set.
+It batches the writes, on a backend that supports byte writes, by default on every platform
+(#531, measured on the Steam Deck); `BLUEWAKE_GATHER_PIPE_BATCH=0`, or the menu's Performance
+switch, keeps direct writes instead. Both require a module prepared with
 `--gather-pipe`; older modules keep their ordinary MMIO path. FIFO diagnostic
 tracing and edge-census builds retain the ordinary handler. Renderer batching,
 whole-module optimized comparisons and performance remain unaccepted until the
@@ -146,8 +146,9 @@ Run `build\windows\BlueWake\BlueWake.exe`.
 | Camera | Click the game, then move the mouse (Esc releases it) |
 | Settings | F1 or Esc after releasing the mouse |
 | Jump / Sprint | Space / Shift; turn on Jump & Sprint in settings (Gameplay) |
+| Speed up | Hold Tab; turn on Speed up in settings (Gameplay), with its own factor |
 | HD look | F2 |
-| Save state / load the latest | F5 / F8 |
+| Save state / load the latest | F5 / F8, or hold Back on a controller and press X / Y; five more slots under the menu's **Save state slots...** |
 | Stage select | F7, once it's on in settings |
 | Frame rate | F9 |
 | Smooth Motion | F10 |
@@ -158,11 +159,14 @@ A few words at the bottom left say what each key did.
 Game controllers work through SDL (Xbox, PlayStation, Switch Pro and others). The title screen wants A to reach
 the file menu. To choose which controller button presses each GameCube button, open settings and use
 **Controls › Controller button mapping**. The optional controller zoom is
-also under **Controls**: when enabled, hold the right-stick click and move that stick up or down; a tap still
+also under **Controls**: when enabled, hold the right-stick click and move that stick up or down, on foot or on the boat; a tap still
 enters or leaves first person. The mouse turns the game's own camera around Link and tilts it, and a left click is A; a
 cutscene, door, Z-target or first-person view takes the camera back.
 **Controls › Mouse button mapping** sets what the left, middle, right and side buttons press, and **Keyboard mapping**
-changes the GameCube buttons' keys. A controller SDL doesn't
+lets you reassign buttons, both sticks, the D-pad, Jump and Sprint. If the key is taken, **Swap** exchanges
+the two bindings when both have keys. **Clear** gives the key to the new control and leaves the old one unbound.
+
+A controller SDL doesn't
 recognise works once its mapping is in a `gamecontrollerdb.txt` (from
 [SDL_GameControllerDB](https://github.com/mdqinc/SDL_GameControllerDB)) beside your saves; the session log's
 `[pad] N controller mappings` line shows it was read.

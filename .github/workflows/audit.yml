@@ -11,6 +11,8 @@ jobs:
         run: python3 -c "import json; d=json.load(open('config/dependencies.lock.json')); assert len(d['dependencies']) > 0"
       - name: Preserve platform signing identities
         run: python3 tests/test_signing_entitlements.py
+      - name: The native generators read the inline frame form
+        run: python3 tests/test_native_generator_frame.py
       - name: Check synthetic profiling fixtures
         run: python3 tests/test_sample_owners.py
       - name: Keep retrace and display timing separate
@@ -27,16 +29,22 @@ jobs:
         run: python3 tests/test_mac_sqlite.py
       - name: Preserve explicit Windows optimization cache selection
         run: python3 tests/test_windows_prepared_cache.py
+      - name: Windows builder prepares fp_checks by default and keeps the direct-call gate opt-in
+        run: python3 tests/test_windows_perf_options.py
       - name: Android --app-only reuses only the module it was compiled as
         run: python3 tests/test_android_app_only.py
       - name: Android training requires player control before accepting a profile
         run: python3 tests/test_android_training.py
+      - name: Android builder prepares fp_checks by default and keeps the direct-call gate opt-in
+        run: python3 tests/test_android_perf_options.py
       - name: Linux builder contracts
         run: python3 tests/test_linux_ci_container.py
       - name: Require complete guest checkpoint comparison coverage
         run: python3 tests/test_guest_checkpoints.py
       - name: Check the benchmark tour on synthetic logs
         run: python3 tests/test_bench_tour.py
+      - name: Every widescreen preset is what its generator makes, and names every pool constant
+        run: python3 tests/test_widescreen_aspect.py
       - name: Check the rendered benchmark on a fake app
         run: |
           python3 -m venv "$RUNNER_TEMP/render-tests"
@@ -47,6 +55,7 @@ jobs:
           python3 tests/test_direct_calls.py
           python3 tests/test_inline_gpr.py
           python3 tests/test_lean_deadlines.py
+          python3 tests/test_fp_checks.py
           python3 tests/native_j3d_source_test.py
           # Match the Apple Python used by PadMint.command.
           /usr/bin/python3 --version
@@ -56,12 +65,28 @@ jobs:
           python3 tests/native_math_source_test.py
       - name: Preserve PadMint routing and prepared-module settings
         run: python3 tests/test_padmint_module.py
+      - name: Preserve RecompLauncher manifest and packaging contracts
+        run: python3 tests/test_recomplauncher_manifest.py
+      - name: Windows packager resolves versioned build dependency licenses
+        run: python3 tests/test_windows_package_release.py
       - name: Step past the four cache operations
         run: python3 tests/test_cache_ops.py
       - name: Bound synthetic instant-text patching under sanitizers
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I runtime/host/src tests/bmg_patch_test.c -o "$RUNNER_TEMP/bluewake_bmg_patch_test"
           "$RUNNER_TEMP/bluewake_bmg_patch_test"
+      - name: Keep Swift Sail's boat above the deck line under sanitizers
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I runtime/host/src tests/sail_steady_test.c -o "$RUNNER_TEMP/bluewake_sail_steady_test"
+          "$RUNNER_TEMP/bluewake_sail_steady_test"
+      - name: Time input delay's bookkeeping under sanitizers
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I runtime/host/src tests/input_latency_test.c -o "$RUNNER_TEMP/bluewake_input_latency_test"
+          "$RUNNER_TEMP/bluewake_input_latency_test"
+      - name: Apply input events once, at the latch or the present, under sanitizers
+        run: |
+          cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I runtime/host/src tests/early_events_test.c -o "$RUNNER_TEMP/bluewake_early_events_test"
+          "$RUNNER_TEMP/bluewake_early_events_test"
       - name: Preserve audio DMA stereo order under sanitizers
         run: |
           cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I runtime/host/src tests/audio_dma_stereo_test.c -o "$RUNNER_TEMP/bluewake_audio_dma_stereo_test"

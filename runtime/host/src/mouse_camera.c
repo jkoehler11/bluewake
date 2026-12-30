@@ -7,6 +7,7 @@
 #include "settings_menu.h"
 #include "save_state.h"
 #include "stage_select_key.h"
+#include "early_events_peek.h"
 #include "mouse_motion.h"
 #include "stick_zoom.h"
 
@@ -57,6 +58,7 @@ enum {
     kViewEye = 0x50u,     // mViewCache.mEye
     kReady = 0x100u,      // m100, m101, m102: the mode's entry is done
     kMode = 0x13Cu,       // dCamera_c::mCurMode
+    kManualOff = 0x144u,  // dCamera_c::m144 (1 normal, 0 manual C-stick camera mode 12)
     kWaterHeight = 0x310u,  // mBG.m5C.m58 and m354: the heights the subject
     kGroundHeight = 0x354u, // camera keeps its eye 5 units above
     kFollowMinRadius = 0x398u, // mWork.follow.m398 / m39C: the follow
@@ -212,6 +214,12 @@ static bool g_stick_owns;       // the last camera_draw was the follow camera, t
 static bool g_stick_aims;       // ... or an aiming view: the stick aims, as the mouse does (aim_frame)
 static bool g_stick_zooms;      // ... one that zooms (telescope, Picto Box): the left stick zooms
 static bool g_stick_can_zoom;   // ... and the current engine is a normal follow camera
+// The boat's camera (rideCamera, engine 8), the player in control: the same
+// R3 + up/down gesture changes its distance (boat_zoom_frame), kept apart from
+// the follow camera's. There a tap does nothing, as before; the rest of the
+// time the right stick stays the game's C-stick.
+static bool g_stick_boat_zoom;
+static double g_boat_zoom = 1.0;
 // Held on a controller's D-pad in the telescope or the Picto Box (whose zoom
 // the C-stick's up and down were), or the left stick pushed all the way: this
 // much of their 1x-9x zoom a second.
@@ -229,6 +237,7 @@ static SDL_JoystickID g_gyro_pad;       // the controller whose gyro is read (0:
 static Uint64 g_gyro_last;              // its last report's sensor time, nanoseconds
 static bool g_conducting; // the Wind Waker is out: its C-stick picks the notes (#156)
 static bool g_stick_click_down; // the stick's click, as last read
+static bool g_stick_controller_active; // controller right stick is driving C-stick (not keyboard T/F/G/H)
 static unsigned long long g_enter_from; // a released R3 tap holds C-stick up until first person takes it
 static unsigned long long g_exit_from; // retrace a click in first person started its push down
 static int g_subject_step;             // first person's push-down step (subjectCamera's m3C4), or -1
@@ -314,9 +323,52 @@ static void observe_gyro(const void* sdl_event, void* user) {
 }
 #endif
 
+// Mouse buttons and the wheel, as the game sees them (observe at the present, or
+// bluewake_mouse_camera_take_early_events at the latch).
+static void apply_mouse_event(const SDL_Event* event) {
+    switch (event->type) {
+    case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (g_captured) {
+            if (event->button.button >= 1 && event->button.button <= BW_MOUSE_BUTTONS) {
+                g_buttons_down |= 1u << (event->button.button - 1);
+                g_buttons_latched |= 1u << (event->button.button - 1);
+            }
+        } else if (event->button.button == SDL_BUTTON_LEFT) {
+            // The click that hands over the mouse is not a press.
+            g_window = event->button.windowID;
+            set_captured(true);
+        }
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (event->button.button >= 1 && event->button.button <= BW_MOUSE_BUTTONS)
+            g_buttons_down &= ~(1u << (event->button.button - 1));
+        break;
+    case SDL_EVENT_MOUSE_WHEEL:
+        // Away from the player zooms in, whichever way the system scrolls
+        // pages (FLIPPED is macOS's natural scrolling).
+        if (g_captured)
+            g_wheel += event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event->wheel.y : event->wheel.y;
+        break;
+    default:
+        break;
+    }
+}
+
+// Step 2b of the input delay plan (early_events.h): with BLUEWAKE_INPUT_REFRESH
+// the latch applies these classes as soon as SDL has them.
+static BwEarlyClass g_early_mouse, g_early_gyro;
+
 static void observe(const void* sdl_event, void* user) {
     (void)user;
     const SDL_Event* event = (const SDL_Event*)sdl_event;
+    // Each event of an early class is checked once, here, whatever happens to
+    // it below: applied at a latch already (early_events.h)?
+    const bool mouse_class = event->type >= SDL_EVENT_MOUSE_BUTTON_DOWN && event->type <= SDL_EVENT_MOUSE_WHEEL;
+    const bool gyro_event =
+        event->type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE && event->gsensor.sensor == SDL_SENSOR_GYRO;
+    const bool applied_early =
+        (mouse_class && bw_early_seen(&g_early_mouse, event->common.timestamp)) ||
+        (gyro_event && bw_early_seen(&g_early_gyro, event->common.timestamp));
     // Before anything can consume it: a controller arriving, leaving or newly
     // recognized may leave player 1 free (controller_ports.h).
     if (event->type == SDL_EVENT_GAMEPAD_ADDED || event->type == SDL_EVENT_GAMEPAD_REMOVED ||
@@ -331,7 +383,7 @@ static void observe(const void* sdl_event, void* user) {
         bw_game_dead_zone(0);
     }
     if (event->type == SDL_EVENT_GAMEPAD_SENSOR_UPDATE) {
-        if (event->gsensor.sensor == SDL_SENSOR_GYRO)
+        if (gyro_event && !applied_early)
             gyro_report(&event->gsensor);
         return;
     }
@@ -357,32 +409,17 @@ static void observe(const void* sdl_event, void* user) {
         return;
     switch (event->type) {
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        if (g_captured) {
-            if (event->button.button >= 1 && event->button.button <= BW_MOUSE_BUTTONS) {
-                g_buttons_down |= 1u << (event->button.button - 1);
-                g_buttons_latched |= 1u << (event->button.button - 1);
-            }
-        } else if (event->button.button == SDL_BUTTON_LEFT) {
-            // The click that hands over the mouse is not a press.
-            g_window = event->button.windowID;
-            set_captured(true);
-        }
-        break;
     case SDL_EVENT_MOUSE_BUTTON_UP:
-        if (event->button.button >= 1 && event->button.button <= BW_MOUSE_BUTTONS)
-            g_buttons_down &= ~(1u << (event->button.button - 1));
+    case SDL_EVENT_MOUSE_WHEEL:
+        // Already applied at a latch: once is enough.
+        if (!applied_early)
+            apply_mouse_event(event);
         break;
     case SDL_EVENT_MOUSE_MOTION:
         if (g_captured) {
             g_sum_x += event->motion.xrel;
             g_sum_y += event->motion.yrel;
         }
-        break;
-    case SDL_EVENT_MOUSE_WHEEL:
-        // Away from the player zooms in, whichever way the system scrolls
-        // pages (FLIPPED is macOS's natural scrolling).
-        if (g_captured)
-            g_wheel += event->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -event->wheel.y : event->wheel.y;
         break;
     case SDL_EVENT_KEY_DOWN:
         if (event->key.scancode == SDL_SCANCODE_ESCAPE)
@@ -506,6 +543,40 @@ static bool pad_held(DolPadState* pad) {
     return true;
 }
 
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+static void apply_mouse_early(const SDL_Event* event, void* user) {
+    (void)user;
+    apply_mouse_event(event);
+}
+
+static bool is_gyro(const SDL_Event* event) { return event->gsensor.sensor == SDL_SENSOR_GYRO; }
+
+static void apply_gyro_early(const SDL_Event* event, void* user) {
+    (void)user;
+    gyro_report(&event->gsensor);
+}
+#endif
+
+void bluewake_mouse_camera_take_early_events(void) {
+#if !(defined(__APPLE__) && TARGET_OS_IPHONE)
+    // Peeked, not taken: the menus and Aurora still get every event at the
+    // present, where observe() skips what was applied here
+    // (early_events_peek.h). Only when the camera has the mouse; otherwise a
+    // click is the one that hands it over, which stays the present's.
+    if (g_enabled && g_captured && !g_blocked)
+        (void)bw_early_peek_apply(&g_early_mouse, SDL_EVENT_MOUSE_BUTTON_DOWN, SDL_EVENT_MOUSE_WHEEL, NULL,
+                                  apply_mouse_early, NULL);
+    if (g_gyro_on && !g_blocked)
+        (void)bw_early_peek_apply(&g_early_gyro, SDL_EVENT_GAMEPAD_SENSOR_UPDATE, SDL_EVENT_GAMEPAD_SENSOR_UPDATE,
+                                  is_gyro, apply_gyro_early, NULL);
+#endif
+}
+
+void bluewake_mouse_camera_early_counts(unsigned* applied, unsigned* skipped) {
+    *applied = g_early_mouse.applied + g_early_gyro.applied;
+    *skipped = g_early_mouse.skipped + g_early_gyro.skipped;
+}
+
 void bluewake_mouse_camera_block(bool blocked) {
     g_blocked = blocked;
     if (blocked)
@@ -524,7 +595,13 @@ static bool env_is(const char* name, char value) {
     return text != NULL && text[0] == value;
 }
 
+// Sail on Z (BLUEWAKE_SAIL_ON_Z=1, off by default): see sail_on_z_frame.
+static bool g_sail_on_z;
+static bool g_sail_z_wrote; // this run has put the sail on Z at least once
+static bool g_on_boat;      // the last camera_draw was the boat's camera, the player in control
+
 static void read_stick_settings(void) {
+    g_sail_on_z = env_is("BLUEWAKE_SAIL_ON_Z", '1');
     g_aim_invert_y = env_is("BLUEWAKE_AIM_INVERT_Y", '1');
     g_stick_zoom_on = env_is("BLUEWAKE_STICK_ZOOM", '1');
 #if defined(__APPLE__) && TARGET_OS_IPHONE
@@ -555,6 +632,8 @@ static void read_stick_settings(void) {
     }
     if (!g_stick_on) {
         g_stick_owns = g_stick_aims = g_stick_zooms = g_stick_can_zoom = g_first_person = g_conducting = false;
+        g_stick_boat_zoom = false;
+        g_stick_controller_active = false;
         g_stick_zoom_axis = 0.0;
         g_stick_zoom_gesture = (BwStickZoomGesture){0};
         g_enter_from = g_exit_from = 0;
@@ -746,18 +825,27 @@ void bluewake_mouse_camera_pad(DolPadState* pad) {
     double x, y, left_x, left_y;
     bool click;
     read_stick_left(&x, &y, &click, NULL, &left_x, &left_y);
+    g_stick_controller_active = bw_stick_track_controller_source(
+        g_stick_controller_active, x, y, kStickDeadZone, kStickInUse, click, g_enter_from != 0 || g_exit_from != 0,
+        pad->substick_x, pad->substick_y);
     const bool pressed = click && !g_stick_click_down;
     double zoom_axis = 0.0;
     const BwStickZoomAction zoom_action = bw_stick_zoom_update(
-        &g_stick_zoom_gesture, g_stick_zoom_on && g_stick_can_zoom, click, x, y, kStickDeadZone, &zoom_axis);
+        &g_stick_zoom_gesture, g_stick_zoom_on && (g_stick_can_zoom || g_stick_boat_zoom), click, x, y,
+        kStickDeadZone, &zoom_axis);
     g_stick_zoom_axis = zoom_action == BW_STICK_ZOOM_ACTIVE ? zoom_axis : 0.0;
-    const bool first_person_tap = zoom_action == BW_STICK_ZOOM_TAP;
+    const bool first_person_tap = zoom_action == BW_STICK_ZOOM_TAP && !g_stick_boat_zoom;
     if (first_person_tap)
         fprintf(stderr, "[stick] first-person tap\n");
     const BwStickTapAction tap_action =
         bw_stick_tap_update(&g_enter_from, g_retrace, first_person_tap, g_first_person, 30u);
     if (zoom_action == BW_STICK_ZOOM_FINISHED)
-        fprintf(stderr, "[stick] camera distance x%.2f\n", g_zoom);
+        fprintf(stderr, g_stick_boat_zoom ? "[stick] boat camera distance x%.2f\n" : "[stick] camera distance x%.2f\n",
+                g_stick_boat_zoom ? g_boat_zoom : g_zoom);
+    // On the boat the right stick is the game's C-stick: while the click is
+    // held to zoom, and until the stick is back at the centre after it, the
+    // boat's camera must not also turn by it.
+    const bool boat_zooming = g_stick_boat_zoom && (click ? g_stick_zoom_gesture.zooming : g_stick_zoom_gesture.block_camera);
     // Pushed mostly up or down it zooms (aim_frame), so it does not also aim.
     // Mostly left or right it is the game's: "keep this picture?" and the
     // gallery choose with it, and the zoom flag stays set there (#191).
@@ -769,6 +857,9 @@ void bluewake_mouse_camera_pad(DolPadState* pad) {
         // the game's own C-stick (its eased camera, first person's push down
         // out, the telescope's zoom) must not also take it. The keyboard's
         // C-stick still goes through while the stick rests.
+        if (sqrt(x * x + y * y) > kStickInUse)
+            pad->substick_x = pad->substick_y = 0;
+    } else if (boat_zooming) {
         if (sqrt(x * x + y * y) > kStickInUse)
             pad->substick_x = pad->substick_y = 0;
     } else if (sqrt(x * x + y * y) > kStickInUse && !bluewake_game_options_invert_camera_x() &&
@@ -1050,6 +1141,60 @@ static void aim_frame(CPUState* cpu, u32 player) {
     }
 }
 
+// The boat's camera styles (rideCamera, engine 8), GZLE01's dCamParam_c::styles
+// in the DOL's data, with their distance (parameter 10) as the game has it. The
+// boat's camera eases to its style's distance each frame, so the distance it
+// is to go to is scaled, not the eased one, in the style itself: only the
+// style in use, from the game's own value every frame, so nothing compounds,
+// and put back to the game's value once the zoom is off. A style the zoom
+// never scaled is never written: with the zoom unused, the game's data is left
+// alone. A save state taken while zoomed keeps the scaled value until the zoom
+// is used on that style again in a later run.
+static const struct {
+    u32 style;
+    float distance;
+} kBoatStyles[] = {
+    {0x80355D00u, 800.f},  // BW07
+    {0x80356018u, 900.f},  // BP07
+    {0x80356228u, 800.f},  // BN07
+    {0x803564BCu, 1000.f}, // BP08
+    {0x80356540u, 1000.f}, // BN08
+    {0x80358850u, 500.f},  // BE08
+    {0x803588D4u, 750.f},  // BE07
+};
+enum { kEngineRide = 8 };
+// Which boat styles this run has scaled and not yet put back.
+static bool g_boat_style_wrote[sizeof kBoatStyles / sizeof kBoatStyles[0]];
+
+static int boat_style_index(CPUState* cpu, u32 style) {
+    if (style == 0u || style_engine(cpu, style) != (u32)kEngineRide)
+        return -1;
+    for (int i = 0; i < (int)(sizeof kBoatStyles / sizeof kBoatStyles[0]); ++i)
+        if (kBoatStyles[i].style == style)
+            return i;
+    return -1;
+}
+
+// At camera_draw, every frame: scales the boat camera's style while the boat's
+// camera is up, the player in control, and the gesture's zoom is on.
+static void boat_zoom_frame(CPUState* cpu, u32 style, bool player) {
+    const int current = player && g_stick_zoom_on ? boat_style_index(cpu, style) : -1;
+    g_stick_boat_zoom = g_stick_on && current >= 0;
+    if (g_stick_boat_zoom && g_stick_zoom_axis != 0.0)
+        g_boat_zoom = bw_stick_zoom_advance(g_boat_zoom, g_stick_zoom_axis, g_stick_zoom_speed * 2.0, kGameFrameSeconds,
+                                            kZoomMin, kZoomMax);
+    for (int i = 0; i < (int)(sizeof kBoatStyles / sizeof kBoatStyles[0]); ++i) {
+        const u32 address = kBoatStyles[i].style + kStyleParams + 4u * 10u;
+        const bool scaled = i == current && g_stick_boat_zoom && g_boat_zoom != 1.0;
+        if (!scaled && !g_boat_style_wrote[i])
+            continue;
+        const float want = kBoatStyles[i].distance * (float)(scaled ? g_boat_zoom : 1.0);
+        if (read_f32(cpu, address) != want)
+            write_f32(cpu, address, want);
+        g_boat_style_wrote[i] = scaled;
+    }
+}
+
 // The wheel in third person scales the follow camera's distance. That camera
 // keeps its distance anywhere between two limits (mWork.follow.m398 / m39C,
 // eased each frame toward the style's p11 / p10 by p14) and leaves it where
@@ -1181,8 +1326,21 @@ static void camera_frame(CPUState* cpu, u32 process) {
     // into 0x803C4C08 + 0x5CCC); the next proc's commonProcInit clears it.
     g_conducting = (mem_read32(cpu, kPlayerStatus1) & kStatus1Conduct) != 0u;
     g_subject_step = g_first_person ? (int)mem_read32(cpu, camera + kSubjectStep) : -1;
+    if (!g_first_person)
+        g_exit_from = 0;
+    if (bw_stick_should_clear_manual_camera(g_stick_on, g_stick_controller_active,
+                                            mem_read32(cpu, camera + kManualOff))) {
+        mem_write32(cpu, camera + kManualOff, 1u);
+        if (g_trace)
+            fprintf(stderr, "[stick] cleared manual camera latch (mode=%u)\n", mem_read32(cpu, camera + kMode));
+    }
     g_stick_owns = false;
     g_stick_can_zoom = false;
+    boat_zoom_frame(cpu, style, !aiming && player_in_control(cpu));
+    // rideCamera (engine 8) is the boat's camera, and only the boat's: every
+    // engine-8 style in GZLE01's dCamParam_c::styles is one of its seven
+    // (BW07, BP07, BN07, BP08, BN08, BE08, BE07).
+    g_on_boat = engine == 8u && !aiming && player_in_control(cpu);
     g_aiming = aiming && player_in_control(cpu);
     g_stick_aims = g_aiming && g_stick_on && g_stick_aim_on;
     g_stick_zooms = g_stick_aims && (mem_read16(cpu, style + kStyleFlags) & kStyleZoom) != 0u;
@@ -1192,6 +1350,7 @@ static void camera_frame(CPUState* cpu, u32 process) {
         // view was up, drop what came in rather than let it pile up.
         g_held = false;
         g_zoom_live = 1.0;
+        g_stick_zoom_axis = 0.0;
         if (!g_aim_ran && mem_read8(cpu, camera + kReady) != 0u)
             g_sum_x = g_sum_y = g_wheel = 0.0;
         g_aim_ran = false;
@@ -1206,12 +1365,53 @@ static void camera_frame(CPUState* cpu, u32 process) {
         // A cutscene or a special camera keeps its own view.
         g_sum_x = g_sum_y = g_wheel = 0.0;
         g_held = false;
+        if (!g_stick_boat_zoom)
+            g_stick_zoom_axis = 0.0;
         return;
     }
     // The mouse's and the stick's view went in at bumpCheck (view_frame);
     // the stick is the camera's until the next draw says otherwise.
     g_stick_owns = g_stick_on;
     g_stick_can_zoom = g_stick_on && (engine == (u32)kEngineFollow || engine == (u32)kEngineFollow2);
+    if (!g_stick_can_zoom && !g_stick_boat_zoom)
+        g_stick_zoom_axis = 0.0;
+}
+
+// Sail on Z. The game keeps two copies of what X, Y and Z hold: the save's
+// (dSv_player_c's mSelectItem, an inventory slot each, at 0x803C4C11..13),
+// which the memory card keeps, and the play state's (the item numbers, at
+// 0x803CA7DB..DD), which Link reads when a button is pressed. On the boat,
+// with the sail owned (inventory slot 1, item 0x78), the play copy's Z is the
+// sail, so Z raises and lowers it. The save's Z is never written: off the
+// boat, or with the option off, the play copy's Z goes back to the item in the
+// save's Z slot, so the player's own Z is what it was, and a save made on the
+// boat keeps it. At the player's update, before Link reads his buttons.
+enum {
+    kSaveSelectZ = 0x803C4C13u, // mPlayerStatusA.mSelectItem[Z]: an inventory slot, 0xFF none
+    kSaveItems = 0x803C4C44u,   // mPlayerItem.mItems[21]: item numbers, 0xFF none
+    kPlaySelectZ = 0x803CA7DDu, // the play state's mSelectItem[Z]: an item number
+    kSailSlot = 1u,
+    kSailItem = 0x78u,
+    kNoItem = 0xFFu,
+};
+
+static void sail_on_z_frame(CPUState* cpu) {
+    if (!g_sail_on_z && !g_sail_z_wrote)
+        return;
+    if (g_sail_on_z && g_on_boat && mem_read8(cpu, kSaveItems + kSailSlot) == kSailItem) {
+        if (mem_read8(cpu, kPlaySelectZ) != kSailItem) {
+            mem_write8(cpu, kPlaySelectZ, kSailItem);
+            if (!g_sail_z_wrote)
+                fprintf(stderr, "[sail] on the boat: Z is the sail (the save's Z is unchanged)\n");
+            g_sail_z_wrote = true;
+        }
+        return;
+    }
+    // Off the boat: Z is the save's Z again, if the play copy still has the sail.
+    const u32 slot = mem_read8(cpu, kSaveSelectZ);
+    const u32 own = slot < 21u ? mem_read8(cpu, kSaveItems + slot) : kNoItem;
+    if (mem_read8(cpu, kPlaySelectZ) == kSailItem && own != kSailItem)
+        mem_write8(cpu, kPlaySelectZ, own);
 }
 
 // Testing only: gives the player an item (BLUEWAKE_MOUSE_TEST_ITEM) on X.
@@ -1292,8 +1492,34 @@ void bluewake_mouse_camera_hook(CPUState* cpu, u32 address) {
             return;
         if (g_test_item >= 0 && g_retrace >= g_test_item_retrace)
             grant_test_item(cpu);
+        sail_on_z_frame(cpu);
         aim_frame(cpu, player);
     }
+}
+
+// A save state was loaded: the camera in it is where the run that took it
+// left it, so the angles held from before the load would swing it round to
+// this run's last view. The game's camera leads again until the mouse or the
+// stick next turns it, and the wheel's distance eases in from the game's own.
+void bluewake_mouse_camera_state_loaded(void) {
+    g_held = false;
+    g_sum_x = g_sum_y = g_wheel = 0.0;
+    g_zoom_live = 1.0;
+    g_aim_ran = false;
+    g_aim_wait = 0;
+    g_aim_yaw_rest = 0.0;
+    g_stick_zoom_axis = 0.0;
+    g_stick_zoom_gesture = (BwStickZoomGesture){0};
+    g_enter_from = 0;
+    g_exit_from = 0;
+    g_stick_owns = false;
+    g_stick_aims = false;
+    g_stick_zooms = false;
+    g_stick_can_zoom = false;
+    g_stick_boat_zoom = false;
+    g_first_person = false;
+    g_aiming = false;
+    g_stick_controller_active = false;
 }
 
 void bluewake_mouse_camera_retrace(void) {
