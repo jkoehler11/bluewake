@@ -811,20 +811,6 @@ static u64 g_async_draw_done_commits;
    second one arriving while one is uncommitted takes the drain. Off by default
    because it changes when the guest observes the GPU finish, so it is measured
    first (issue #539). */
-/* Patch 0197 adds the FIFO stream position to GXRuntime. CI builds the host
-   against the pinned RecompCore, not the patch series, so a host can be
-   compiled without those functions: keep the drain path then, and let a
-   prepared build - which does apply 0197 - have the overlap. */
-#if defined(DOL_PLATFORM_GX_STREAM_POSITION)
-#define bw_gx_stream_position() dol_platform_gx_position()
-#define bw_gx_stream_parsed()   dol_platform_gx_parsed()
-#define bw_gx_stream_service()  dol_platform_gx_service()
-#else
-#define bw_gx_stream_position() 0u
-#define bw_gx_stream_parsed()   0u
-#define bw_gx_stream_service()  false
-#endif
-
 static bool g_draw_done_overlap;
 static bool g_draw_done_pending;
 static u64 g_draw_done_target;
@@ -7555,6 +7541,8 @@ static bool host_state_load(const char* path, CPUState* cpu,
     // lists, vertex arrays, textures) as it translates.
     if (g_state_aurora)
         dol_aurora_gx_drain();
+    // A finish the overlap still owes belongs to the frame being replaced.
+    g_draw_done_pending = false;
     memcpy(cpu, chunk->data, saved.cpu_pod_size);
     memcpy(cpu->ram, mem1->data, cpu->ram_size);
     chunk = bw_state_find(&reader, "ARAM");
@@ -7860,7 +7848,7 @@ unsigned bluewake_status_read(char* text, size_t size) {
    position instead and commits when the worker reaches it, and the guest
    spends those microseconds on its own next frame. */
 static bool draw_done_position(void) {
-    g_draw_done_target = bw_gx_stream_position();
+    g_draw_done_target = dol_platform_gx_position();
     // No position from the backend (no translation worker, a traced frame, a
     // headless build): there is nothing to defer to, and the caller keeps the
     // drain it would have taken. Without this the finish would simply never be
@@ -7918,11 +7906,20 @@ static void draw_done_force(const char* why) {
 static void draw_done_service(void) {
     if (!g_draw_done_overlap)
         return;
-    if (bw_gx_stream_service())
+    if (dol_platform_gx_service())
         ++g_draw_done_presents;
     if (!g_draw_done_pending)
         return;
-    if (bw_gx_stream_parsed() < g_draw_done_target)
+    const u64 parsed = dol_platform_gx_parsed();
+    if (parsed == 0u) {
+        // No worker to wait for: the front end failed after the position was
+        // taken, or nothing has been parsed yet. The count would never reach
+        // the target in the first case, and the guest sleeps in GXDrawDone
+        // until the finish, so take the drain.
+        draw_done_force("no parsed count");
+        return;
+    }
+    if (parsed < g_draw_done_target)
         return;
     draw_done_commit();
     if (g_draw_done_deferred == 1u || g_draw_done_deferred % 600u == 0u)
