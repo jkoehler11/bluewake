@@ -1,0 +1,247 @@
+From e2270157b52febe1b7dd73579e62a5068c693d85 Mon Sep 17 00:00:00 2001
+From: James Koehler-Killeen <kohlykohl@gmail.com>
+Date: Wed, 30 Dec 2026 22:58:37 +0000
+Subject: [PATCH] Aurora: make a new surface when Android has replaced the
+ window's (bluewake#714)
+
+Android takes the window's native surface away in the background and gives it
+a new one on return. begin_frame released Aurora's surface only when it ran
+while the window was not presentable. With the guest held at a present the
+whole time (a menu or the HD import's wait sheet), it did not run: the app
+came back presentable, with g_surface still made for the old native window.
+Its texture was Lost, the reconfigure asked for that failed with
+VK_ERROR_SURFACE_LOST_KHR, and Dawn turned that into a lost device and an abort.
+
+window counts the native surfaces taken away, and the surface remembers the
+count it was made at. begin_frame makes a new surface when they differ, and
+nothing configures, acquires from or presents one that is out of date (a
+rotation while in the background configured it from the resize event).
+refresh_surface also holds the surface lock from its presentable check to the
+new surface.
+
+The count only changes on Android; every other platform behaves as before.
+---
+ GXRuntime/graphics/aurora/lib/aurora.cpp     | 15 ++++--
+ GXRuntime/graphics/aurora/lib/webgpu/gpu.cpp | 55 ++++++++++++--------
+ GXRuntime/graphics/aurora/lib/webgpu/gpu.hpp |  5 ++
+ GXRuntime/graphics/aurora/lib/window.cpp     | 13 ++++-
+ GXRuntime/graphics/aurora/lib/window.hpp     |  4 ++
+ 5 files changed, 64 insertions(+), 28 deletions(-)
+
+diff --git a/GXRuntime/graphics/aurora/lib/aurora.cpp b/GXRuntime/graphics/aurora/lib/aurora.cpp
+index ca81830119..e0c1592424 100644
+--- a/GXRuntime/graphics/aurora/lib/aurora.cpp
++++ b/GXRuntime/graphics/aurora/lib/aurora.cpp
+@@ -249,7 +249,9 @@ bool begin_frame() noexcept {
+     if (window::is_paused()) {
+       return false;
+     }
+-    if (!g_surface) {
++    // With the guest held while the app was in the background, no frame came
++    // here to release the surface, and the window has a new one by now (bluewake#714).
++    if (!g_surface || !webgpu::surface_current()) {
+       webgpu::refresh_surface(true);
+       if (!g_surface) {
+         return false;
+@@ -386,9 +388,12 @@ void end_frame() noexcept {
+     const bool suppressed = g_presentSuppressed.load(std::memory_order_relaxed);
+     // Out of sight, no texture is asked for either (window::is_occluded).
+     const bool occluded = window::is_occluded();
++    // The surface's window is gone: begin_frame makes a new surface.
++    bool replaced = false;
+     {
+       window::SurfaceLock surfaceLock;
+-      if (!suppressed && !occluded && window::is_presentable() && g_surface) {
++      replaced = !webgpu::surface_current();
++      if (!suppressed && !occluded && !replaced && window::is_presentable() && g_surface) {
+         ZoneScopedN("Acquire texture");
+         // The window's newest size first (Vulkan, window::follow_window_size):
+         // the picture is placed in the surface at its new size.
+@@ -528,7 +533,7 @@ void end_frame() noexcept {
+       wgpu::ConvertibleStatus status = wgpu::Status::Error;
+       {
+         window::SurfaceLock surfaceLock;
+-        if (window::is_presentable()) {
++        if (window::is_presentable() && webgpu::surface_current()) {
+           const auto presentStart = std::chrono::steady_clock::now();
+           status = g_surface.Present();
+           const auto presentMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+@@ -553,8 +558,8 @@ void end_frame() noexcept {
+         Log.warn("Surface present failed");
+         webgpu::release_surface();
+       }
+-    } else if (g_surface && !suppressed && !occluded) {
+-      // With the present suppressed (or the window out of sight) the status is
++    } else if (g_surface && !suppressed && !occluded && !replaced) {
++      // With the present suppressed (or the window out of sight or gone) the status is
+       // not the surface's: taking it for Error dropped a working surface, and
+       // on Direct3D 12 the swapchain made in its place for the same window
+       // failed (E_ACCESSDENIED) and lost the device at the first fast-forwarded
+diff --git a/GXRuntime/graphics/aurora/lib/webgpu/gpu.cpp b/GXRuntime/graphics/aurora/lib/webgpu/gpu.cpp
+index 271d0f3c26..fb8fb0baa9 100644
+--- a/GXRuntime/graphics/aurora/lib/webgpu/gpu.cpp
++++ b/GXRuntime/graphics/aurora/lib/webgpu/gpu.cpp
+@@ -71,6 +71,8 @@ bool g_textureComponentSwizzleSupported = false;
+ bool g_dualSourceBlendingSupported = false;
+ bool g_deviceLock = false;
+ static std::atomic_bool g_initialized = false;
++// window::surface_generation() when g_surface was made.
++static uint32_t g_surfaceGeneration = 0;
+ 
+ namespace {
+ 
+@@ -746,6 +748,7 @@ static bool create_surface() {
+     return false;
+   }
+   window::SurfaceLock surfaceLock;
++  const uint32_t generation = window::surface_generation();
+   const auto chainedDescriptor = utils::SetupWindowAndGetSurfaceDescriptor(window);
+   if (!chainedDescriptor) {
+     Log.error("Failed to create surface descriptor for current window");
+@@ -761,6 +764,25 @@ static bool create_surface() {
+     Log.error("Failed to create surface");
+     return false;
+   }
++  g_surfaceGeneration = generation;
++  return true;
++}
++
++bool surface_current() noexcept { return g_surfaceGeneration == window::surface_generation(); }
++
++// Configures g_surface as g_graphicsConfig says. False when its native window
++// is gone: the next begin_frame makes a new surface.
++static bool configure_surface() {
++  auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
++  surfaceConfiguration.device = g_device;
++  {
++    window::SurfaceLock surfaceLock;
++    if (!surface_current()) {
++      return false;
++    }
++    g_surface.Configure(&surfaceConfiguration);
++  }
++  g_surfaceConfigures.fetch_add(1, std::memory_order_relaxed);
+   return true;
+ }
+ 
+@@ -1160,13 +1182,7 @@ static void resize_swapchain_internal(uint32_t width, uint32_t height, uint32_t
+   if (force || surfaceChanged) {
+     g_graphicsConfig.surfaceConfiguration.width = nativeWidth;
+     g_graphicsConfig.surfaceConfiguration.height = nativeHeight;
+-    auto surfaceConfiguration = g_graphicsConfig.surfaceConfiguration;
+-    surfaceConfiguration.device = g_device;
+-    {
+-      window::SurfaceLock surfaceLock;
+-      g_surface.Configure(&surfaceConfiguration);
+-    }
+-    g_surfaceConfigures.fetch_add(1, std::memory_order_relaxed);
++    configure_surface();
+   }
+   g_frameBuffer = create_render_texture(width, height, true);
+   g_frameBufferResolved = create_render_texture(width, height, false);
+@@ -1189,14 +1205,7 @@ bool follow_surface_size() noexcept {
+   }
+   config.width = nativeWidth;
+   config.height = nativeHeight;
+-  auto surfaceConfiguration = config;
+-  surfaceConfiguration.device = g_device;
+-  {
+-    window::SurfaceLock surfaceLock;
+-    g_surface.Configure(&surfaceConfiguration);
+-  }
+-  g_surfaceConfigures.fetch_add(1, std::memory_order_relaxed);
+-  return true;
++  return configure_surface();
+ }
+ 
+ bool refresh_surface(bool recreate) {
+@@ -1204,15 +1213,17 @@ bool refresh_surface(bool recreate) {
+   if (!g_instance || !g_device) {
+     return false;
+   }
+-  if (!window::is_presentable()) {
+-    {
+-      window::SurfaceLock surfaceLock;
++  {
++    // Held from the check to the new surface, so that the native window cannot
++    // go in between.
++    window::SurfaceLock surfaceLock;
++    if (!window::is_presentable()) {
+       release_surface_locked();
++      return false;
++    }
++    if ((!g_surface || recreate || !surface_current()) && !create_surface()) {
++      return false;
+     }
+-    return false;
+-  }
+-  if ((!g_surface || recreate) && !create_surface()) {
+-    return false;
+   }
+   uint32_t width = g_graphicsConfig.surfaceConfiguration.width;
+   uint32_t height = g_graphicsConfig.surfaceConfiguration.height;
+diff --git a/GXRuntime/graphics/aurora/lib/webgpu/gpu.hpp b/GXRuntime/graphics/aurora/lib/webgpu/gpu.hpp
+index 4320dfb757..aca79e8950 100644
+--- a/GXRuntime/graphics/aurora/lib/webgpu/gpu.hpp
++++ b/GXRuntime/graphics/aurora/lib/webgpu/gpu.hpp
+@@ -67,6 +67,11 @@ extern bool g_deviceLock;
+ bool initialize(AuroraBackend backend, bool allowCpu);
+ void shutdown();
+ void release_surface() noexcept;
++// False once Android has taken away the native window g_surface was made for:
++// configuring or presenting it then fails with VK_ERROR_SURFACE_LOST_KHR, which
++// Dawn turns into a lost device. Ask under a window::SurfaceLock before using
++// g_surface; refresh_surface makes a new one.
++bool surface_current() noexcept;
+ bool refresh_surface(bool recreate = true);
+ void resize_swapchain(uint32_t width, uint32_t height, uint32_t nativeWidth, uint32_t nativeHeight, bool force = false);
+ // The window's newest size (window::follow_window_size, the thread that polls
+diff --git a/GXRuntime/graphics/aurora/lib/window.cpp b/GXRuntime/graphics/aurora/lib/window.cpp
+index 474a7c4612..126dd2589d 100644
+--- a/GXRuntime/graphics/aurora/lib/window.cpp
++++ b/GXRuntime/graphics/aurora/lib/window.cpp
+@@ -56,6 +56,7 @@ std::atomic_bool g_surfaceReady = false;
+ #else
+ std::atomic_bool g_surfaceReady = true;
+ #endif
++std::atomic_uint32_t g_surfaceGeneration = 0; // surface_generation
+ bool g_lastPaused = false;
+ bool g_gotFocus = false;
+ 
+@@ -562,7 +563,17 @@ bool is_presentable() noexcept {
+ 
+ bool is_occluded() noexcept { return g_occluded.load(std::memory_order_acquire); }
+ 
+-void set_surface_ready(bool ready) noexcept { g_surfaceReady.store(ready, std::memory_order_release); }
++void set_surface_ready(bool ready) noexcept {
++  // SDLSurface says "not ready" before it takes the activity mutex to let the
++  // native window go: under a SurfaceLock, an unchanged count means the window
++  // is still there.
++  if (!ready) {
++    g_surfaceGeneration.fetch_add(1, std::memory_order_release);
++  }
++  g_surfaceReady.store(ready, std::memory_order_release);
++}
++
++uint32_t surface_generation() noexcept { return g_surfaceGeneration.load(std::memory_order_acquire); }
+ 
+ SurfaceLock::SurfaceLock() noexcept {
+ #if defined(SDL_PLATFORM_ANDROID)
+diff --git a/GXRuntime/graphics/aurora/lib/window.hpp b/GXRuntime/graphics/aurora/lib/window.hpp
+index 794be8c665..f65d65bc98 100644
+--- a/GXRuntime/graphics/aurora/lib/window.hpp
++++ b/GXRuntime/graphics/aurora/lib/window.hpp
+@@ -47,6 +47,10 @@ bool is_presentable() noexcept;
+ // out): it gets no drawables, so none is asked for.
+ bool is_occluded() noexcept;
+ void set_surface_ready(bool ready) noexcept;
++// Android: how many times the system has taken the window's native surface
++// away. A surface made before the last time is dead even once the window is
++// presentable again (webgpu::surface_current). Always 0 elsewhere.
++uint32_t surface_generation() noexcept;
+ void set_title(const char* title);
+ void set_fullscreen(bool fullscreen);
+ bool get_fullscreen();
+-- 
+2.43.0
+

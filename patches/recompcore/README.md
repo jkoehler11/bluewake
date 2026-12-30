@@ -355,3 +355,8 @@ Patch 0222 (RecompCore #73, `codex/drop-held-presents-at-shutdown`, `a91a816a`, 
 deferred presents still waiting when Aurora shuts down, on the render worker after everything queued, before RmlUi
 and ImGui shut down. The worker's idle hook kept presenting held frames after the shutdown's synchronize, and one
 could draw the FPS counter after ImGui was gone (#656, a SIGSEGV in `ImGui_ImplWGPU_RenderDrawData`).
+
+Patch 0224 (`e2270157`, on `bluewake-next` after #39) makes a new surface when Android has replaced the window's
+native one. With the game held (a menu, or the HD import's wait sheet) while the app was in the background, Aurora
+kept the surface made for the old native window and configured it again on return, which aborted with
+`VK_ERROR_SURFACE_LOST_KHR` (#714). Only Android ever replaces the native surface; other platforms are unchanged.
