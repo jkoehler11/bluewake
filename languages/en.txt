@@ -283,6 +283,10 @@ setting.BLUEWAKE_ART_FIXES.label = Art fixes for flags, banners and capes (testi
 setting.BLUEWAKE_ART_FIXES.note = Draws the reefs', Forsaken Fortress's and the cannon boats' flags, the floating barrels' banners, Darknut's and Phantom Ganon's capes and the goal flag with their own art instead of noise. Off by default while it is tested. Needs a build with mods. Takes effect when BlueWake starts again.
 setting.BLUEWAKE_ART_FIXES.group = Fixes
 
+setting.BLUEWAKE_INPUT_REFRESH.label = Read input just before the game does
+setting.BLUEWAKE_INPUT_REFRESH.note = Experimental. Reads the controller, the keyboard, mouse buttons and gyro aim right before the game takes them, instead of when the last frame was shown, so a press can reach the game up to a frame sooner. Off by default. Takes effect when BlueWake starts again.
+setting.BLUEWAKE_INPUT_REFRESH.group = Input
+
 setting.BLUEWAKE_MENU_PAUSES.label = Pause the game while the menu is open
 setting.BLUEWAKE_MENU_PAUSES.group = The menu
 
