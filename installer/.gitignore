@@ -1,0 +1,8 @@
+node_modules/
+dist/
+out/
+work/
+src-tauri/target/
+src-tauri/gen/
+recomplauncher.json
+work.*.log
